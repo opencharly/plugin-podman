@@ -31,6 +31,12 @@ const (
 // (D-DEP-12).
 const stopTimeout = 90 * time.Second
 
+// word is this driver's word: its row of the driver table is `spec.Drivers[word]`.
+const word = "podman"
+
+// row is this driver's row, which says what it serves (D-DRV-3).
+var row = spec.Drivers[word]
+
 // A driver runs podman for one account.
 type driver struct {
 	// tool is the podman command, and global are the options it takes before the subcommand.
@@ -43,7 +49,7 @@ type driver struct {
 }
 
 func newDriver() *driver {
-	return &driver{tool: "/usr/bin/podman",
+	return &driver{tool: "/usr/bin/" + string(row.Tool),
 		report: func(ctx context.Context, event spec.Event) error {
 			executor, err := core(ctx)
 			if err != nil {
@@ -170,6 +176,11 @@ func (d *driver) inspect(ctx context.Context, identity spec.Ref) (*container, er
 
 // transition moves a deployment to `running`, `stopped` or `absent`. A target it is in already is reached.
 func (d *driver) transition(ctx context.Context, in spec.TransitionInput) error {
+	switch in.To {
+	case "running", "stopped", "absent":
+	default:
+		return callerror.Errorf("invalid", "%q is no target state", in.To)
+	}
 	c, err := d.inspect(ctx, in.Identity)
 	if err != nil {
 		return err
@@ -200,8 +211,6 @@ func (d *driver) transition(ctx context.Context, in spec.TransitionInput) error 
 			return callerror.Errorf("not_found", "%s is not realized, so it cannot stop", in.Identity)
 		}
 		return d.end(ctx, in.Identity, c)
-	default:
-		return callerror.Errorf("invalid", "%q is no target state", in.To)
 	}
 	return err
 }
@@ -252,6 +261,11 @@ func (d *driver) status(ctx context.Context, in spec.NodeInput) (spec.StatusOutp
 	if c == nil {
 		return spec.StatusOutput{State: "absent"}, nil
 	}
+	return stateOf(c), nil
+}
+
+// stateOf is what `status` says of a container there is.
+func stateOf(c *container) spec.StatusOutput {
 	out := spec.StatusOutput{
 		Revision: spec.Digest(c.Config.Labels[labelRevision]),
 		Admitted: spec.Digest(c.Config.Labels[labelAdmitted]),
@@ -270,11 +284,10 @@ func (d *driver) status(ctx context.Context, in spec.NodeInput) (spec.StatusOutp
 		out.State = "failed"
 		out.Message = spec.Text("podman says " + c.State.Status)
 	}
-	return out, nil
+	return out
 }
 
 // venue says where a command for the deployment runs: the container of the driver row's accesses (D-DRV-3).
-// `spec` carries no Go value of the driver table, so the accesses are written here (opencharly/spec#1017).
 func (d *driver) venue(ctx context.Context, in spec.NodeInput) (spec.VenueOutput, error) {
 	c, err := d.inspect(ctx, in.Identity)
 	if err != nil {
@@ -284,8 +297,8 @@ func (d *driver) venue(ctx context.Context, in spec.NodeInput) (spec.VenueOutput
 		return nil, callerror.Errorf("not_found", "%s is not realized, so it has no venue", in.Identity)
 	}
 	return spec.VenueOutput{
-		"container": map[string]any{"driver": "podman", "name": containerName(in.Identity), "namespace": "default"},
-		"access":    []any{"exec", "copy", "log", "console", "forward"},
+		"container": map[string]any{"driver": word, "name": containerName(in.Identity), "namespace": "default"},
+		"access":    accesses(),
 	}, nil
 }
 
@@ -329,4 +342,13 @@ func (w *armWriter) Write(p []byte) (int, error) {
 		return 0, err
 	}
 	return len(p), nil
+}
+
+// accesses are the accesses of the venue of a deployment this driver creates: its row's (D-DRV-3).
+func accesses() []any {
+	out := make([]any, len(row.Access))
+	for i, a := range row.Access {
+		out[i] = a
+	}
+	return out
 }

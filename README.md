@@ -19,10 +19,10 @@ The driver acts only on the container named `charly-<deployment>` that carries t
 `charly.deployment=<deployment>`; it leaves every other container alone. It runs `/usr/bin/podman` as the user that
 charly runs as, and asks charly where that user's folders are: a moved data folder moves podman's store with it.
 
-## When charly carries it
+## With charly
 
-It will be the driver of a `pod` deployment unless a machine's own settings, the local document
-`~/.config/charly/charly.yml`, name another.
+charly does not carry this plugin, so it runs no `pod` deployment of charly's. A machine's own settings, the local
+document `~/.config/charly/charly.yml`, name the driver of its `pod` deployments, and `podman` is the default one.
 
 Full reference: https://opencharly.ai
 

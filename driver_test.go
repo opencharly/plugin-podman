@@ -376,3 +376,50 @@ func TestACancelledFollowIsCancelled(t *testing.T) {
 		t.Errorf("cancelled follow answered %v", err)
 	}
 }
+
+// The venue serves what the driver row gives (D-DRV-3), and nothing else.
+func TestTheRowIsTheDriverTables(t *testing.T) {
+	if row.Subsystem != "pod" || newDriver().tool != "/usr/bin/"+string(row.Tool) {
+		t.Errorf("row %+v, tool %s", row, newDriver().tool)
+	}
+	if got := accesses(); len(got) != len(row.Access) || len(got) == 0 {
+		t.Errorf("accesses %v of row %v", got, row.Access)
+	}
+}
+
+// Every state podman names has its state of the deployment, and one it does not know is `failed`.
+func TestEveryContainerStateHasADeploymentState(t *testing.T) {
+	for status, want := range map[string]string{
+		"running": "running", "stopping": "running", "paused": "paused", "created": "stopped",
+		"configured": "stopped", "exited": "stopped", "stopped": "stopped", "removing": "failed",
+	} {
+		c := &container{}
+		c.State.Status = status
+		out := stateOf(c)
+		if string(out.State) != want {
+			t.Errorf("%s: %s, want %s", status, out.State, want)
+		}
+		if want == "failed" && out.Message != "podman says removing" {
+			t.Errorf("an unknown state says %q", out.Message)
+		}
+	}
+}
+
+// A target that is no state fails before anything runs.
+func TestAnUnknownTargetIsInvalid(t *testing.T) {
+	d := &driver{tool: "/nonexistent"}
+	if err := d.transition(context.Background(), spec.TransitionInput{Identity: "app", To: "sideways"}); code(err) != "invalid" {
+		t.Errorf("got %v", err)
+	}
+}
+
+// A stop timeout that is no duration fails, and stops nothing.
+func TestAMalformedStopTimeoutIsInternal(t *testing.T) {
+	d := &driver{tool: "/nonexistent"}
+	c := &container{}
+	c.State.Status = "running"
+	c.Config.Labels = map[string]string{labelStopTimeout: "soon"}
+	if err := d.end(context.Background(), "app", c); code(err) != "internal" {
+		t.Errorf("got %v", err)
+	}
+}

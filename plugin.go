@@ -13,6 +13,6 @@ import (
 // NewServer is the plugin's method-table server.
 func NewServer() pb.CharlyServer {
 	d := newDriver()
-	return sdk.NewDriverServer("github.com/opencharly/plugin-podman", "podman",
+	return sdk.NewDriverServer("github.com/opencharly/plugin-podman", word,
 		sdk.DriverMethods{Transition: d.transition, Status: d.status, Venue: d.venue, Log: d.log})
 }
