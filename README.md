@@ -14,7 +14,8 @@ The plugin of the driver word `podman`. charly does not carry this plugin, so it
     states one. What still runs then it ends by force, and the command says so;
   - say its state;
   - name the container, so that charly runs commands in it;
-  - show what it has written to its log.
+  - show what it has written to its log;
+  - copy files into it and out of it, also while it is stopped.
 
 A deployment that publishes a port, and one written inside another, are not realized yet: the driver refuses them
 before it changes anything. For each secret the driver puts the value in podman's secret store, and removes it
