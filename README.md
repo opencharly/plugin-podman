@@ -4,11 +4,17 @@ The plugin of the driver word `podman`, the default driver of charly's `pod` dep
 
 ## What it provides
 
-Nothing yet: the repository holds no plugin, so no `charly.yml` can name it.
+- `driver:podman` — the pod driver: it moves a deployment's container between running, stopped and absent, says its
+  status, says where a command for it runs, and hands on its log. It does not create a deployment yet: `realize`
+  waits for charly to hand a built image over (opencharly/charly#1772).
+
+The driver acts only on a container that carries the label `charly.deployment` with the deployment's name. It runs
+`/usr/bin/podman` as your account, against your own podman store.
 
 ## Use it
 
-There is nothing to run yet. A `pod` deployment's driver is chosen by the local document's `driver:`.
+It is the driver of a `pod` deployment on every machine whose own settings, the local document
+`~/.config/charly/charly.yml`, name no other one.
 
 Full reference: https://opencharly.ai
 
