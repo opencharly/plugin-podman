@@ -59,7 +59,8 @@ func liveDriver(t *testing.T) *driver {
 // The container waits one second before a stop forces it, unless the test says another time.
 func create(t *testing.T, d *driver, identity string, command ...string) {
 	t.Helper()
-	args := append([]string{"create", "--name", containerName(spec.Ref(identity)),
+	// The driver neither makes nor connects a network, and a CI runner gives a container none of its own.
+	args := append([]string{"create", "--network", "none", "--name", containerName(spec.Ref(identity)),
 		"--label", labelDeployment + "=" + identity, "--label", labelRevision + "=sha256:" + strings.Repeat("1", 64),
 		"--label", labelStopTimeout + "=1s", image}, command...)
 	if _, err := d.run(context.Background(), args...); err != nil {
