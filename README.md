@@ -5,7 +5,8 @@ The plugin of the driver word `podman`, the default driver of charly's `pod` dep
 ## What it provides
 
 - `driver:podman` — the driver of a `pod` deployment. For the deployment's container it can:
-  - start it, stop it, or remove it (the states `running`, `stopped` and `absent`);
+  - start it, stop it, or remove it (the states `running`, `stopped` and `absent`). A stop asks what runs to end and
+    waits `90s`; what still runs then it ends by force, and says so;
   - say its state;
   - name the container, so that charly runs commands in it;
   - show what it has written to its log.

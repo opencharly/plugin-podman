@@ -2,6 +2,7 @@ package podman
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"os/exec"
@@ -9,8 +10,11 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/opencharly/sdk"
 	"github.com/opencharly/spec/callerror"
+	pb "github.com/opencharly/spec/proto"
 	"github.com/opencharly/spec/spec"
+	"google.golang.org/grpc"
 )
 
 const image = "docker.io/library/busybox:1.37"
@@ -28,6 +32,7 @@ func liveDriver(t *testing.T) *driver {
 		t.Fatal(err)
 	}
 	d.global = []string{"--root", filepath.Join(dir, "root"), "--runroot", filepath.Join(dir, "run"), "--log-level", "error"}
+	d.report = func(context.Context, spec.Event) error { return nil }
 	t.Cleanup(func() {
 		ctx := context.Background()
 		for _, args := range [][]string{{"container", "rm", "--all", "--force"}, {"image", "rm", "--all", "--force"}} {
@@ -46,10 +51,12 @@ func liveDriver(t *testing.T) *driver {
 }
 
 // create makes the container of a deployment as realize will: its name and its labels.
+// The container waits one second before a stop forces it, unless the test says another time.
 func create(t *testing.T, d *driver, identity string, command ...string) {
 	t.Helper()
 	args := append([]string{"create", "--name", containerName(spec.Ref(identity)),
-		"--label", labelDeployment + "=" + identity, "--label", labelRevision + "=sha256:" + strings.Repeat("1", 64), image}, command...)
+		"--label", labelDeployment + "=" + identity, "--label", labelRevision + "=sha256:" + strings.Repeat("1", 64),
+		"--label", labelStopTimeout + "=1s", image}, command...)
 	if _, err := d.run(context.Background(), args...); err != nil {
 		t.Fatal(err)
 	}
@@ -194,5 +201,58 @@ func TestAPausedContainerRunsAndStopsAgain(t *testing.T) {
 		if s := state(t, d, "held"); s != target {
 			t.Fatalf("after %s: %s", target, s)
 		}
+	}
+}
+
+// A process that ends when it is asked to is not forced; one that ignores the signal is forced after its stop
+// timeout, and the driver says so (D-DEP-12).
+func TestAStopForcesOnlyWhatDoesNotEndAndSaysSo(t *testing.T) {
+	d := liveDriver(t)
+	var said []spec.Event
+	d.report = func(_ context.Context, event spec.Event) error {
+		said = append(said, event)
+		return nil
+	}
+	create(t, d, "polite", "sh", "-c", "trap 'exit 0' TERM; while true; do sleep 0.1; done")
+	create(t, d, "deaf", "sh", "-c", "trap '' TERM; while true; do sleep 0.1; done")
+	for _, identity := range []string{"polite", "deaf"} {
+		if err := to(t, d, identity, "running"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := to(t, d, "polite", "stopped"); err != nil || len(said) != 0 {
+		t.Fatalf("a polite stop: %v, said %v", err, said)
+	}
+	if err := to(t, d, "deaf", "absent"); err != nil {
+		t.Fatal(err)
+	}
+	if len(said) != 1 || said[0].Identity != "deaf" || !strings.Contains(string(said[0].Message), "ended by force") {
+		t.Fatalf("a forced stop said %v", said)
+	}
+	if s := state(t, d, "deaf"); s != "absent" {
+		t.Fatalf("after absent: %s", s)
+	}
+}
+
+// reportClient is core's side of the `report` row alone.
+type reportClient struct {
+	pb.CharlyClient
+	sent *spec.Event
+}
+
+func (c reportClient) Report(_ context.Context, in *pb.ReportInput, _ ...grpc.CallOption) (*pb.ReportOutput, error) {
+	return &pb.ReportOutput{}, json.Unmarshal(in.GetReport(), c.sent)
+}
+
+// The driver's own report goes to the `report` row under the call it serves.
+func TestTheDriverReportsToCore(t *testing.T) {
+	var sent spec.Event
+	ctx := sdk.ContextWithExecutor(context.Background(), sdk.NewInProcExecutor(reportClient{sent: &sent}, "test"))
+	ctx = sdk.ContextWithCallHeader(ctx, []byte(`{"call_id":"c-1","key":"driver:podman","deadline":"1m","grace":"1s"}`))
+	if err := newDriver().report(ctx, spec.Event{Identity: "app", Activity: "stop", Message: "forced"}); err != nil {
+		t.Fatal(err)
+	}
+	if sent.Call_id != "c-1" || sent.Identity != "app" || sent.Message != "forced" {
+		t.Errorf("sent %+v", sent)
 	}
 }

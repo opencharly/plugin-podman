@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/opencharly/sdk"
 	"github.com/opencharly/spec/callerror"
@@ -22,16 +23,32 @@ const (
 	labelDeployment = "charly.deployment"
 	labelRevision   = "charly.revision"
 	labelAdmitted   = "charly.admitted"
+	// labelStopTimeout is the longest `stop_timeout` of the stack's services, which `realize` records.
+	labelStopTimeout = "charly.stop_timeout"
 )
+
+// stopTimeout is how long a stop waits before it ends what still runs by force, where no service states one
+// (D-DEP-12).
+const stopTimeout = 90 * time.Second
 
 // A driver runs podman for one account.
 type driver struct {
 	// tool is the podman command, and global are the options it takes before the subcommand.
 	tool   string
 	global []string
+	// report sends core a notice of the call being served (D-PROTO-10).
+	report func(context.Context, spec.Event) error
 }
 
-func newDriver() *driver { return &driver{tool: "/usr/bin/podman"} }
+func newDriver() *driver {
+	return &driver{tool: "/usr/bin/podman", report: func(ctx context.Context, event spec.Event) error {
+		executor, err := sdk.ExecutorForInvoke(ctx, "github.com/opencharly/plugin-podman")
+		if err != nil {
+			return err
+		}
+		return executor.Report(ctx, event)
+	}}
+}
 
 // environment is what podman needs of the account: a plugin has no environment of its own (D-PROTO-2).
 func environment() ([]string, error) {
@@ -123,7 +140,10 @@ func (d *driver) transition(ctx context.Context, in spec.TransitionInput) error 
 		if c == nil {
 			return nil
 		}
-		_, err = d.run(ctx, "container", "rm", "--force", name)
+		if err := d.end(ctx, in.Identity, c); err != nil {
+			return err
+		}
+		_, err = d.run(ctx, "container", "rm", name)
 	case "running":
 		switch {
 		case c == nil:
@@ -136,24 +156,51 @@ func (d *driver) transition(ctx context.Context, in spec.TransitionInput) error 
 			_, err = d.run(ctx, "container", "start", name)
 		}
 	case "stopped":
-		switch {
-		case c == nil:
+		if c == nil {
 			return callerror.Errorf("not_found", "%s is not realized, so it cannot stop", in.Identity)
-		case c.State.Status == "exited" || c.State.Status == "created":
-			return nil
-		case c.State.Status == "paused":
-			// podman stops no paused container.
-			if _, err = d.run(ctx, "container", "unpause", name); err != nil {
-				return err
-			}
-			_, err = d.run(ctx, "container", "stop", name)
-		default:
-			_, err = d.run(ctx, "container", "stop", name)
 		}
+		return d.end(ctx, in.Identity, c)
 	default:
 		return callerror.Errorf("invalid", "%q is no target state", in.To)
 	}
 	return err
+}
+
+// end asks what runs in the container to end, waits for its stop timeout, ends the rest by force, and says so
+// (D-DEP-12). A container that does not run has nothing to end.
+func (d *driver) end(ctx context.Context, identity spec.Ref, c *container) error {
+	name := containerName(identity)
+	switch c.State.Status {
+	case "exited", "created", "configured", "stopped":
+		return nil
+	case "paused":
+		// podman stops no paused container.
+		if _, err := d.run(ctx, "container", "unpause", name); err != nil {
+			return err
+		}
+	}
+	wait := stopTimeout
+	if said := c.Config.Labels[labelStopTimeout]; said != "" {
+		var err error
+		if wait, err = time.ParseDuration(said); err != nil {
+			return callerror.Errorf("internal", "the label %s of %s holds %q: %v", labelStopTimeout, name, said, err)
+		}
+	}
+	// podman takes whole seconds; a part of one waits the next whole one.
+	seconds := strconv.FormatInt(int64((wait+time.Second-1)/time.Second), 10)
+	if _, err := d.run(ctx, "container", "stop", "--time", seconds, name); err != nil {
+		return err
+	}
+	after, err := d.inspect(ctx, identity)
+	if err != nil {
+		return err
+	}
+	// 128 + SIGKILL: podman had to kill what did not end on its own.
+	if after != nil && after.State.ExitCode == 137 {
+		return d.report(ctx, spec.Event{Identity: identity, Activity: "stop",
+			Message: spec.Text("still ran after " + wait.String() + ", so it was ended by force")})
+	}
+	return nil
 }
 
 // status reports the state of a deployment's container.
