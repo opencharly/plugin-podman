@@ -1,7 +1,6 @@
 # plugin-podman
 
-The plugin of the driver word `podman`, which is to run charly's `pod` deployments by default. charly does not carry
-it yet.
+The plugin of the driver word `podman`. charly does not carry this plugin, so it runs no `pod` deployment with it.
 
 ## What it provides
 
@@ -21,8 +20,9 @@ charly runs as, and asks charly where that user's folders are: a moved data fold
 
 ## With charly
 
-charly does not carry this plugin, so it runs no `pod` deployment of charly's. A machine's own settings, the local
-document `~/.config/charly/charly.yml`, name the driver of its `pod` deployments, and `podman` is the default one.
+charly carries no driver of this plugin, so no `pod` deployment runs on it. A machine's own settings, the local
+document `~/.config/charly/charly.yml`, name the driver of its `pod` deployments; `podman` is the name used when they
+name none.
 
 Full reference: https://opencharly.ai
 
