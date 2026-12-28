@@ -5,8 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os/exec"
-	"os/user"
 	"strconv"
 	"strings"
 	"sync"
@@ -38,31 +38,71 @@ type driver struct {
 	global []string
 	// report sends core a notice of the call being served (D-PROTO-10).
 	report func(context.Context, spec.Event) error
+	// hostPath asks core where a host path is (D-PROTO-24).
+	hostPath func(context.Context, spec.HostPath) (spec.Directory, error)
 }
 
 func newDriver() *driver {
-	return &driver{tool: "/usr/bin/podman", report: func(ctx context.Context, event spec.Event) error {
-		executor, err := sdk.ExecutorForInvoke(ctx, "github.com/opencharly/plugin-podman")
-		if err != nil {
-			return err
-		}
-		return executor.Report(ctx, event)
-	}}
+	return &driver{tool: "/usr/bin/podman",
+		report: func(ctx context.Context, event spec.Event) error {
+			executor, err := core(ctx)
+			if err != nil {
+				return err
+			}
+			return executor.Report(ctx, event)
+		},
+		hostPath: func(ctx context.Context, path spec.HostPath) (spec.Directory, error) {
+			executor, err := core(ctx)
+			if err != nil {
+				return "", err
+			}
+			value, err := executor.Get(ctx, spec.StoreKeyWire{HostPath: path})
+			if err != nil {
+				return "", err
+			}
+			return value.HostPath, nil
+		}}
 }
 
-// environment is what podman needs of the account: a plugin has no environment of its own (D-PROTO-2).
-func environment() ([]string, error) {
-	u, err := user.Current()
-	if err != nil {
-		return nil, callerror.Errorf("unavailable", "the account: %v", err)
+// core is the plugin's way to core's rows for the call it serves.
+func core(ctx context.Context) (*sdk.Executor, error) {
+	return sdk.ExecutorForInvoke(ctx, "github.com/opencharly/plugin-podman")
+}
+
+// environment is what podman needs of the account: a plugin has no environment of its own (D-PROTO-2), so it
+// asks core where the account's places are, and a moved root moves podman with charly (D-PROTO-24).
+func (d *driver) environment(ctx context.Context) ([]string, error) {
+	env := []string{"PATH=/usr/bin:/usr/sbin:/bin"}
+	for _, v := range []struct {
+		prefix string
+		path   spec.HostPath
+	}{
+		{"HOME=", "~/"},
+		{"XDG_RUNTIME_DIR=", "$XDG_RUNTIME_DIR"},
+		{"XDG_DATA_HOME=", "$XDG_DATA_HOME"},
+		{"XDG_CONFIG_HOME=", "$XDG_CONFIG_HOME"},
+		{"DBUS_SESSION_BUS_ADDRESS=unix:path=", "$XDG_RUNTIME_DIR/bus"},
+	} {
+		place, err := d.hostPath(ctx, v.path)
+		if err != nil {
+			return nil, err
+		}
+		env = append(env, v.prefix+string(place))
 	}
-	run := "/run/user/" + u.Uid
-	return []string{"HOME=" + u.HomeDir, "XDG_RUNTIME_DIR=" + run,
-		"DBUS_SESSION_BUS_ADDRESS=unix:path=" + run + "/bus", "PATH=/usr/bin:/usr/sbin:/bin"}, nil
+	return env, nil
+}
+
+// failed is the error of a podman command: a call that was cancelled or ran out of time answers that
+// (D-PROTO-8), any other failure is `unavailable`.
+func failed(ctx context.Context, what string, err error, said string) error {
+	if ctx.Err() != nil {
+		return fmt.Errorf("%s: %w", what, ctx.Err())
+	}
+	return callerror.Errorf("unavailable", "%s: %v: %s", what, err, strings.TrimSpace(said))
 }
 
 func (d *driver) command(ctx context.Context, args ...string) (*exec.Cmd, error) {
-	env, err := environment()
+	env, err := d.environment(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -80,7 +120,7 @@ func (d *driver) run(ctx context.Context, args ...string) (string, error) {
 	var out, errs bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &errs
 	if err := cmd.Run(); err != nil {
-		return "", callerror.Errorf("unavailable", "podman %s: %v: %s", args[0], err, strings.TrimSpace(errs.String()))
+		return "", failed(ctx, "podman "+args[0], err, errs.String())
 	}
 	return strings.TrimSpace(out.String()), nil
 }
@@ -112,7 +152,7 @@ func (d *driver) inspect(ctx context.Context, identity spec.Ref) (*container, er
 		if errors.As(err, &exit) && exit.ExitCode() == 1 {
 			return nil, nil
 		}
-		return nil, callerror.Errorf("unavailable", "podman container exists %s: %v", name, err)
+		return nil, failed(ctx, "podman container exists "+name, err, "")
 	}
 	out, err := d.run(ctx, "container", "inspect", name)
 	if err != nil {
@@ -234,6 +274,7 @@ func (d *driver) status(ctx context.Context, in spec.NodeInput) (spec.StatusOutp
 }
 
 // venue says where a command for the deployment runs: the container of the driver row's accesses (D-DRV-3).
+// `spec` carries no Go value of the driver table, so the accesses are written here (opencharly/spec#1017).
 func (d *driver) venue(ctx context.Context, in spec.NodeInput) (spec.VenueOutput, error) {
 	c, err := d.inspect(ctx, in.Identity)
 	if err != nil {
@@ -269,7 +310,7 @@ func (d *driver) log(ctx context.Context, in spec.LogInput, arm sdk.Arm) error {
 	cmd.Stdout = &armWriter{arm: arm, stream: "stdout", send: &send}
 	cmd.Stderr = &armWriter{arm: arm, stream: "stderr", send: &send}
 	if err := cmd.Run(); err != nil {
-		return callerror.Errorf("unavailable", "podman logs: %v", err)
+		return failed(ctx, "podman logs", err, "")
 	}
 	return nil
 }

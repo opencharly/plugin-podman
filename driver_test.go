@@ -6,7 +6,9 @@ import (
 	"errors"
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -33,6 +35,7 @@ func liveDriver(t *testing.T) *driver {
 	}
 	d.global = []string{"--root", filepath.Join(dir, "root"), "--runroot", filepath.Join(dir, "run"), "--log-level", "error"}
 	d.report = func(context.Context, spec.Event) error { return nil }
+	d.hostPath = places(t, nil)
 	t.Cleanup(func() {
 		ctx := context.Background()
 		for _, args := range [][]string{{"container", "rm", "--all", "--force"}, {"image", "rm", "--all", "--force"}} {
@@ -254,5 +257,111 @@ func TestTheDriverReportsToCore(t *testing.T) {
 	}
 	if sent.Call_id != "c-1" || sent.Identity != "app" || sent.Message != "forced" {
 		t.Errorf("sent %+v", sent)
+	}
+}
+
+// places answers host paths as core does for this account, with moved roots in place of the account's.
+func places(t *testing.T, moved map[spec.HostPath]string) func(context.Context, spec.HostPath) (spec.Directory, error) {
+	t.Helper()
+	u, err := user.Current()
+	if err != nil {
+		t.Fatal(err)
+	}
+	run := "/run/user/" + u.Uid
+	at := map[spec.HostPath]string{"~/": u.HomeDir, "$XDG_RUNTIME_DIR": run, "$XDG_RUNTIME_DIR/bus": run + "/bus",
+		"$XDG_DATA_HOME": filepath.Join(u.HomeDir, ".local/share"), "$XDG_CONFIG_HOME": filepath.Join(u.HomeDir, ".config")}
+	for path, place := range moved {
+		at[path] = place
+	}
+	return func(_ context.Context, path spec.HostPath) (spec.Directory, error) {
+		place, ok := at[path]
+		if !ok {
+			return "", callerror.Errorf("unavailable", "%s has no root on this host", path)
+		}
+		return spec.Directory(place), nil
+	}
+}
+
+// A moved data root moves podman's store with it (D-PROTO-24).
+func TestAMovedDataRootMovesTheStore(t *testing.T) {
+	d := newDriver()
+	if _, err := os.Stat(d.tool); err != nil {
+		t.Skipf("no podman at %s: %v", d.tool, err)
+	}
+	dir, err := os.MkdirTemp("/var/tmp", "podman-driver-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if out, err := exec.Command("podman", "unshare", "rm", "-rf", dir).CombinedOutput(); err != nil {
+			t.Errorf("removing %s: %v: %s", dir, err, out)
+		}
+	})
+	d.hostPath = places(t, map[spec.HostPath]string{"$XDG_DATA_HOME": filepath.Join(dir, "data")})
+	d.global = []string{"--runroot", filepath.Join(dir, "run"), "--log-level", "error"}
+	root, err := d.run(context.Background(), "info", "--format", "{{.Store.GraphRoot}}")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := filepath.Join(dir, "data", "containers", "storage"); root != want {
+		t.Errorf("the store is %s, want %s", root, want)
+	}
+}
+
+// A host path core cannot resolve fails the call as core says.
+func TestAHostPathCoreCannotResolveFailsTheCall(t *testing.T) {
+	d := newDriver()
+	d.hostPath = func(_ context.Context, path spec.HostPath) (spec.Directory, error) {
+		return "", callerror.Errorf("unavailable", "%s has no root on this host", path)
+	}
+	if _, err := d.status(context.Background(), spec.NodeInput{Identity: "app"}); code(err) != "unavailable" {
+		t.Errorf("got %v", err)
+	}
+}
+
+// getClient is core's side of the `host_path` store alone.
+type getClient struct {
+	pb.CharlyClient
+}
+
+func (getClient) Get(_ context.Context, in *pb.GetInput, _ ...grpc.CallOption) (*pb.GetOutput, error) {
+	var key spec.StoreKeyWire
+	if err := json.Unmarshal(in.GetGet(), &key); err != nil {
+		return nil, err
+	}
+	out, err := json.Marshal(spec.StoreValueWire{HostPath: spec.Directory("/at/" + string(key.HostPath))})
+	return &pb.GetOutput{Get: out}, err
+}
+
+// The driver asks the `host_path` store under the call it serves.
+func TestTheDriverAsksCoreForHostPaths(t *testing.T) {
+	ctx := sdk.ContextWithExecutor(context.Background(), sdk.NewInProcExecutor(getClient{}, "test"))
+	ctx = sdk.ContextWithCallHeader(ctx, []byte(`{"call_id":"c-1","key":"driver:podman","deadline":"1m","grace":"1s"}`))
+	env, err := newDriver().environment(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"XDG_DATA_HOME=/at/$XDG_DATA_HOME", "DBUS_SESSION_BUS_ADDRESS=unix:path=/at/$XDG_RUNTIME_DIR/bus"} {
+		if !slices.Contains(env, want) {
+			t.Errorf("no %s in %v", want, env)
+		}
+	}
+}
+
+// A cancelled or expired call answers so (D-PROTO-8).
+func TestACancelledFollowIsCancelled(t *testing.T) {
+	d := liveDriver(t)
+	create(t, d, "app", "sh", "-c", "echo out; sleep 300")
+	if err := to(t, d, "app", "running"); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	err := d.log(ctx, spec.LogInput{Identity: "app", Follow: true}, func(spec.StreamWire) error {
+		cancel()
+		return nil
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Errorf("cancelled follow answered %v", err)
 	}
 }
