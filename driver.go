@@ -164,6 +164,12 @@ func (d *driver) inspect(ctx context.Context, identity spec.Ref) (*container, er
 	if err != nil {
 		return nil, err
 	}
+	return ownContainer(identity, out)
+}
+
+// ownContainer reads the answer of `inspect` for a deployment: one container, with its identity.
+func ownContainer(identity spec.Ref, out string) (*container, error) {
+	name := containerName(identity)
 	var all []container
 	if err := json.Unmarshal([]byte(out), &all); err != nil || len(all) != 1 {
 		return nil, callerror.Errorf("unavailable", "podman container inspect %s answered %s: %v", name, strconv.Itoa(len(all)), err)
@@ -228,15 +234,10 @@ func (d *driver) end(ctx context.Context, identity spec.Ref, c *container) error
 			return err
 		}
 	}
-	wait := stopTimeout
-	if said := c.Config.Labels[labelStopTimeout]; said != "" {
-		var err error
-		if wait, err = time.ParseDuration(said); err != nil {
-			return callerror.Errorf("internal", "the label %s of %s holds %q: %v", labelStopTimeout, name, said, err)
-		}
+	wait, seconds, err := stopWait(name, c.Config.Labels)
+	if err != nil {
+		return err
 	}
-	// podman takes whole seconds; a part of one waits the next whole one.
-	seconds := strconv.FormatInt(int64((wait+time.Second-1)/time.Second), 10)
 	if _, err := d.run(ctx, "container", "stop", "--time", seconds, name); err != nil {
 		return err
 	}
@@ -250,6 +251,19 @@ func (d *driver) end(ctx context.Context, identity spec.Ref, c *container) error
 			Message: spec.Text("still ran after " + wait.String() + ", so it was ended by force")})
 	}
 	return nil
+}
+
+// stopWait is how long a stop of the container waits, and the same in the whole seconds podman takes: a part
+// of one waits the next whole one.
+func stopWait(name string, labels map[string]string) (time.Duration, string, error) {
+	wait := stopTimeout
+	if said := labels[labelStopTimeout]; said != "" {
+		var err error
+		if wait, err = time.ParseDuration(said); err != nil {
+			return 0, "", callerror.Errorf("internal", "the label %s of %s holds %q: %v", labelStopTimeout, name, said, err)
+		}
+	}
+	return wait, strconv.FormatInt(int64((wait+time.Second-1)/time.Second), 10), nil
 }
 
 // status reports the state of a deployment's container.

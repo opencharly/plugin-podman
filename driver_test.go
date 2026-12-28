@@ -107,6 +107,12 @@ func TestADeploymentMovesBetweenItsStates(t *testing.T) {
 			t.Errorf("%s of what is not realized: %v", target, err)
 		}
 	}
+	if _, err := d.venue(context.Background(), spec.NodeInput{Identity: "app"}); code(err) != "not_found" {
+		t.Errorf("venue of what is not realized: %v", err)
+	}
+	if err := d.log(context.Background(), spec.LogInput{Identity: "app"}, nil); code(err) != "not_found" {
+		t.Errorf("log of what is not realized: %v", err)
+	}
 	create(t, d, "app", "sleep", "300")
 	if s := state(t, d, "app"); s != "stopped" {
 		t.Fatalf("created: %s", s)
@@ -153,6 +159,12 @@ func TestAContainerThatIsNotCharlysIsNeverTouched(t *testing.T) {
 	if _, err := d.status(context.Background(), spec.NodeInput{Identity: "other"}); code(err) != "unavailable" {
 		t.Errorf("status of a stranger's container: %v", err)
 	}
+	if _, err := d.venue(context.Background(), spec.NodeInput{Identity: "other"}); code(err) != "unavailable" {
+		t.Errorf("venue of a stranger's container: %v", err)
+	}
+	if err := d.log(context.Background(), spec.LogInput{Identity: "other"}, nil); code(err) != "unavailable" {
+		t.Errorf("log of a stranger's container: %v", err)
+	}
 	if err := to(t, d, "other", "absent"); code(err) != "unavailable" {
 		t.Errorf("absent of a stranger's container: %v", err)
 	}
@@ -177,6 +189,10 @@ func TestLogKeepsStdoutAndStderrApart(t *testing.T) {
 	}
 	if said["stdout"] != "out\n" || said["stderr"] != "err\n" {
 		t.Errorf("log said %q", said)
+	}
+	refuse := func(spec.StreamWire) error { return errors.New("the caller takes no more") }
+	if err := d.log(context.Background(), spec.LogInput{Identity: "talk"}, refuse); code(err) != "unavailable" {
+		t.Errorf("a log its caller refuses: %v", err)
 	}
 }
 
@@ -421,5 +437,79 @@ func TestAMalformedStopTimeoutIsInternal(t *testing.T) {
 	c.Config.Labels = map[string]string{labelStopTimeout: "soon"}
 	if err := d.end(context.Background(), "app", c); code(err) != "internal" {
 		t.Errorf("got %v", err)
+	}
+}
+
+// `inspect` answers the one container of the deployment, or the call fails.
+func TestOnlyTheOneContainerOfTheDeploymentIsRead(t *testing.T) {
+	own := `{"Config":{"Labels":{"charly.deployment":"app"}}}`
+	if c, err := ownContainer("app", "["+own+"]"); err != nil || c == nil {
+		t.Errorf("its own container: %v", err)
+	}
+	for _, said := range []string{"no json", "[]", "[" + own + "," + own + "]", "[{}]"} {
+		if _, err := ownContainer("app", said); code(err) != "unavailable" {
+			t.Errorf("%s: %v", said, err)
+		}
+	}
+}
+
+// A stop waits the recorded time, 90 seconds where none is, and podman takes whole seconds (D-DEP-12).
+func TestAStopWaitsItsTimeoutInWholeSeconds(t *testing.T) {
+	for said, want := range map[string]string{"": "90", "1s": "1", "1500ms": "2", "2m": "120"} {
+		if _, seconds, err := stopWait("charly-app", map[string]string{labelStopTimeout: said}); err != nil || seconds != want {
+			t.Errorf("%q: %s, %v, want %s", said, seconds, err, want)
+		}
+	}
+}
+
+// A podman that cannot be run is not the same as no container.
+func TestAPodmanThatCannotBeRunIsUnavailable(t *testing.T) {
+	d := &driver{tool: "/nonexistent", hostPath: places(t, nil)}
+	if out, err := d.status(context.Background(), spec.NodeInput{Identity: "app"}); code(err) != "unavailable" {
+		t.Errorf("status %+v, %v", out, err)
+	}
+}
+
+// downClient is a core whose store answers no call.
+type downClient struct {
+	pb.CharlyClient
+}
+
+func (downClient) Get(context.Context, *pb.GetInput, ...grpc.CallOption) (*pb.GetOutput, error) {
+	return nil, errors.New("core is gone")
+}
+
+// The driver fails where it cannot reach core: with no call to serve, and where core answers no path.
+func TestADriverThatCannotReachCoreFails(t *testing.T) {
+	d := newDriver()
+	if err := d.report(context.Background(), spec.Event{}); err == nil {
+		t.Error("a report with no call to serve")
+	}
+	if _, err := d.hostPath(context.Background(), "~/"); err == nil {
+		t.Error("a host path with no call to serve")
+	}
+	ctx := sdk.ContextWithExecutor(context.Background(), sdk.NewInProcExecutor(downClient{}, "test"))
+	ctx = sdk.ContextWithCallHeader(ctx, []byte(`{"call_id":"c-1","key":"driver:podman","deadline":"1m","grace":"1s"}`))
+	if place, err := d.hostPath(ctx, "~/"); err == nil {
+		t.Errorf("a core that answers no path gave %q", place)
+	}
+}
+
+// A container whose stop time is no duration is not removed.
+func TestAMalformedStopTimeoutKeepsTheContainer(t *testing.T) {
+	d := liveDriver(t)
+	name := containerName("soon")
+	if _, err := d.run(context.Background(), "create", "--name", name, "--label", labelDeployment+"=soon",
+		"--label", labelStopTimeout+"=soon", image, "sleep", "300"); err != nil {
+		t.Fatal(err)
+	}
+	if err := to(t, d, "soon", "running"); err != nil {
+		t.Fatal(err)
+	}
+	if err := to(t, d, "soon", "absent"); code(err) != "internal" {
+		t.Errorf("absent: %v", err)
+	}
+	if s := state(t, d, "soon"); s != "running" {
+		t.Errorf("after it: %s", s)
 	}
 }
