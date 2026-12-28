@@ -1,0 +1,238 @@
+package podman
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"os/exec"
+	"os/user"
+	"strconv"
+	"strings"
+	"sync"
+
+	"github.com/opencharly/sdk"
+	"github.com/opencharly/spec/callerror"
+	"github.com/opencharly/spec/spec"
+)
+
+// The labels of a container this driver made. `charly.deployment` is its ownership mark: the driver never
+// touches a container that does not carry the identity it was asked about.
+const (
+	labelDeployment = "charly.deployment"
+	labelRevision   = "charly.revision"
+	labelAdmitted   = "charly.admitted"
+)
+
+// A driver runs podman for one account.
+type driver struct {
+	// tool is the podman command, and global are the options it takes before the subcommand.
+	tool   string
+	global []string
+}
+
+func newDriver() *driver { return &driver{tool: "/usr/bin/podman"} }
+
+// environment is what podman needs of the account: a plugin has no environment of its own (D-PROTO-2).
+func environment() ([]string, error) {
+	u, err := user.Current()
+	if err != nil {
+		return nil, callerror.Errorf("unavailable", "the account: %v", err)
+	}
+	run := "/run/user/" + u.Uid
+	return []string{"HOME=" + u.HomeDir, "XDG_RUNTIME_DIR=" + run,
+		"DBUS_SESSION_BUS_ADDRESS=unix:path=" + run + "/bus", "PATH=/usr/bin:/usr/sbin:/bin"}, nil
+}
+
+func (d *driver) command(ctx context.Context, args ...string) (*exec.Cmd, error) {
+	env, err := environment()
+	if err != nil {
+		return nil, err
+	}
+	cmd := exec.CommandContext(ctx, d.tool, append(append([]string{}, d.global...), args...)...)
+	cmd.Env = env
+	return cmd, nil
+}
+
+// run runs one podman command and answers its output.
+func (d *driver) run(ctx context.Context, args ...string) (string, error) {
+	cmd, err := d.command(ctx, args...)
+	if err != nil {
+		return "", err
+	}
+	var out, errs bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &out, &errs
+	if err := cmd.Run(); err != nil {
+		return "", callerror.Errorf("unavailable", "podman %s: %v: %s", args[0], err, strings.TrimSpace(errs.String()))
+	}
+	return strings.TrimSpace(out.String()), nil
+}
+
+// containerName is the name of the container of a deployment.
+func containerName(identity spec.Ref) string { return "charly-" + string(identity) }
+
+// A container is what `inspect` says of one.
+type container struct {
+	State struct {
+		Status   string `json:"Status"`
+		ExitCode int    `json:"ExitCode"`
+	} `json:"State"`
+	Config struct {
+		Labels map[string]string `json:"Labels"`
+	} `json:"Config"`
+}
+
+// inspect reads the container of a deployment. It answers nil where there is none, and refuses a
+// container that carries the name but not the identity: that one is not charly's to act on.
+func (d *driver) inspect(ctx context.Context, identity spec.Ref) (*container, error) {
+	name := containerName(identity)
+	exists, err := d.command(ctx, "container", "exists", name)
+	if err != nil {
+		return nil, err
+	}
+	if err := exists.Run(); err != nil {
+		var exit *exec.ExitError
+		if errors.As(err, &exit) && exit.ExitCode() == 1 {
+			return nil, nil
+		}
+		return nil, callerror.Errorf("unavailable", "podman container exists %s: %v", name, err)
+	}
+	out, err := d.run(ctx, "container", "inspect", name)
+	if err != nil {
+		return nil, err
+	}
+	var all []container
+	if err := json.Unmarshal([]byte(out), &all); err != nil || len(all) != 1 {
+		return nil, callerror.Errorf("unavailable", "podman container inspect %s answered %s: %v", name, strconv.Itoa(len(all)), err)
+	}
+	if all[0].Config.Labels[labelDeployment] != string(identity) {
+		return nil, callerror.Errorf("unavailable", "the container %s is not the deployment %s: it has no label %s", name, identity, labelDeployment)
+	}
+	return &all[0], nil
+}
+
+// transition moves a deployment to `running`, `stopped` or `absent`. A target it is in already is reached.
+func (d *driver) transition(ctx context.Context, in spec.TransitionInput) error {
+	c, err := d.inspect(ctx, in.Identity)
+	if err != nil {
+		return err
+	}
+	name := containerName(in.Identity)
+	switch in.To {
+	case "absent":
+		if c == nil {
+			return nil
+		}
+		_, err = d.run(ctx, "container", "rm", "--force", name)
+	case "running":
+		switch {
+		case c == nil:
+			return callerror.Errorf("not_found", "%s is not realized, so it cannot run", in.Identity)
+		case c.State.Status == "running":
+			return nil
+		case c.State.Status == "paused":
+			_, err = d.run(ctx, "container", "unpause", name)
+		default:
+			_, err = d.run(ctx, "container", "start", name)
+		}
+	case "stopped":
+		switch {
+		case c == nil:
+			return callerror.Errorf("not_found", "%s is not realized, so it cannot stop", in.Identity)
+		case c.State.Status == "exited" || c.State.Status == "created":
+			return nil
+		default:
+			_, err = d.run(ctx, "container", "stop", name)
+		}
+	default:
+		return callerror.Errorf("invalid", "%q is no target state", in.To)
+	}
+	return err
+}
+
+// status reports the state of a deployment's container.
+func (d *driver) status(ctx context.Context, in spec.NodeInput) (spec.StatusOutput, error) {
+	c, err := d.inspect(ctx, in.Identity)
+	if err != nil {
+		return spec.StatusOutput{}, err
+	}
+	if c == nil {
+		return spec.StatusOutput{State: "absent"}, nil
+	}
+	out := spec.StatusOutput{
+		Revision: spec.Digest(c.Config.Labels[labelRevision]),
+		Admitted: spec.Digest(c.Config.Labels[labelAdmitted]),
+	}
+	switch c.State.Status {
+	case "running", "stopping":
+		out.State = "running"
+	case "paused":
+		out.State = "paused"
+	case "created", "configured", "exited", "stopped":
+		out.State = "stopped"
+		if c.State.ExitCode != 0 {
+			out.Message = spec.Text("exited with code " + strconv.Itoa(c.State.ExitCode))
+		}
+	default:
+		out.State = "failed"
+		out.Message = spec.Text("podman says " + c.State.Status)
+	}
+	return out, nil
+}
+
+// venue says where a command for the deployment runs: the container of the driver row's accesses (D-DRV-3).
+func (d *driver) venue(ctx context.Context, in spec.NodeInput) (spec.VenueOutput, error) {
+	c, err := d.inspect(ctx, in.Identity)
+	if err != nil {
+		return nil, err
+	}
+	if c == nil {
+		return nil, callerror.Errorf("not_found", "%s is not realized, so it has no venue", in.Identity)
+	}
+	return spec.VenueOutput{
+		"container": map[string]any{"driver": "podman", "name": containerName(in.Identity), "namespace": "default"},
+		"access":    []any{"exec", "copy", "log", "console", "forward"},
+	}, nil
+}
+
+// log hands on what the container has written, and with `follow` what it writes, stdout and stderr apart.
+func (d *driver) log(ctx context.Context, in spec.LogInput, arm sdk.Arm) error {
+	c, err := d.inspect(ctx, in.Identity)
+	if err != nil {
+		return err
+	}
+	if c == nil {
+		return callerror.Errorf("not_found", "%s is not realized, so it has no log", in.Identity)
+	}
+	args := []string{"container", "logs"}
+	if in.Follow {
+		args = append(args, "--follow")
+	}
+	cmd, err := d.command(ctx, append(args, containerName(in.Identity))...)
+	if err != nil {
+		return err
+	}
+	var send sync.Mutex
+	cmd.Stdout = &armWriter{arm: arm, stream: "stdout", send: &send}
+	cmd.Stderr = &armWriter{arm: arm, stream: "stderr", send: &send}
+	if err := cmd.Run(); err != nil {
+		return callerror.Errorf("unavailable", "podman logs: %v", err)
+	}
+	return nil
+}
+
+// An armWriter hands every piece written to it on as one chunk of a stream.
+type armWriter struct {
+	arm    sdk.Arm
+	stream string
+	send   *sync.Mutex
+}
+
+func (w *armWriter) Write(p []byte) (int, error) {
+	w.send.Lock()
+	defer w.send.Unlock()
+	if err := w.arm(spec.StreamWire{Chunk: &spec.StreamChunk{Stream: w.stream, Data: spec.Base64(p)}}); err != nil {
+		return 0, err
+	}
+	return len(p), nil
+}
