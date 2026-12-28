@@ -4,13 +4,17 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"os/user"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/opencharly/sdk"
 	"github.com/opencharly/spec/callerror"
@@ -19,10 +23,45 @@ import (
 	"google.golang.org/grpc"
 )
 
-const image = "docker.io/library/busybox:1.37"
+const image = "public.ecr.aws/docker/library/busybox:1.37"
 
-// liveDriver is a driver on the real podman, in a store of its own, so a test touches nothing of the
-// account's containers. It skips where the host has no usable podman (C9).
+// pulled is the image of the tests, fetched once a run and loaded into the store of each test.
+var pulled struct {
+	sync.Once
+	dir string
+	err error
+}
+
+func TestMain(m *testing.M) {
+	code := m.Run()
+	if err := os.RemoveAll(pulled.dir); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		code = 1
+	}
+	os.Exit(code)
+}
+
+// loadImage puts the image in the store of a driver. A registry that answers no pull fails the test: a test that
+// cannot run its container has proven nothing.
+func loadImage(t *testing.T, d *driver) {
+	t.Helper()
+	ctx := context.Background()
+	pulled.Do(func() {
+		if pulled.dir, pulled.err = os.MkdirTemp("/var/tmp", "podman-image-"); pulled.err != nil {
+			return
+		}
+		if _, pulled.err = d.run(ctx, "pull", "--quiet", image); pulled.err == nil {
+			_, pulled.err = d.run(ctx, "save", "--quiet", "-o", filepath.Join(pulled.dir, "image.tar"), image)
+		}
+	})
+	if pulled.err != nil {
+		t.Fatalf("the image %s: %v", image, pulled.err)
+	}
+	if _, err := d.run(ctx, "load", "--quiet", "-i", filepath.Join(pulled.dir, "image.tar")); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // needsSession skips a test that runs containers where the account has no user session: rootless podman has no
 // cgroups and no freezer there (a CI job is such a host).
 func needsSession(t *testing.T) {
@@ -32,6 +71,8 @@ func needsSession(t *testing.T) {
 	}
 }
 
+// liveDriver is a driver on the real podman, in a store of its own, so a test touches nothing of the account's
+// containers. It skips where the host has no podman (C9).
 func liveDriver(t *testing.T) *driver {
 	t.Helper()
 	needsSession(t)
@@ -57,19 +98,17 @@ func liveDriver(t *testing.T) *driver {
 			t.Errorf("removing %s: %v: %s", dir, err, out)
 		}
 	})
-	if _, err := d.run(context.Background(), "pull", "--quiet", image); err != nil {
-		t.Skipf("podman cannot pull %s: %v", image, err)
-	}
+	loadImage(t, d)
 	return d
 }
 
 // create makes the container of a deployment as realize will: its name and its labels.
-// The container waits one second before a stop forces it, unless the test says another time.
+// The container waits one second before a stop forces it.
 func create(t *testing.T, d *driver, identity string, command ...string) {
 	t.Helper()
 	args := append([]string{"create", "--name", containerName(spec.Ref(identity)),
 		"--label", labelDeployment + "=" + identity, "--label", labelRevision + "=sha256:" + strings.Repeat("1", 64),
-		"--label", labelStopTimeout + "=1s", image}, command...)
+		"--label", labelStopTimeout + "=1s", "--label", labelAdmitted + "=sha256:" + strings.Repeat("2", 64), image}, command...)
 	if _, err := d.run(context.Background(), args...); err != nil {
 		t.Fatal(err)
 	}
@@ -113,6 +152,18 @@ func TestADeploymentMovesBetweenItsStates(t *testing.T) {
 	if err := d.log(context.Background(), spec.LogInput{Identity: "app"}, nil); code(err) != "not_found" {
 		t.Errorf("log of what is not realized: %v", err)
 	}
+	var said *callerror.Error
+	if _, err := d.venue(context.Background(), spec.NodeInput{Identity: "app"}); !errors.As(err, &said) || said.Said.Identity != "app" {
+		t.Errorf("the error names no deployment: %v", err)
+	}
+	for _, call := range []error{
+		to(t, d, "app", "running"),
+		d.log(context.Background(), spec.LogInput{Identity: "app"}, nil),
+	} {
+		if !errors.As(call, &said) || said.Said.Identity != "app" {
+			t.Errorf("the error names no deployment: %v", call)
+		}
+	}
 	create(t, d, "app", "sleep", "300")
 	if s := state(t, d, "app"); s != "stopped" {
 		t.Fatalf("created: %s", s)
@@ -129,8 +180,15 @@ func TestADeploymentMovesBetweenItsStates(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if name := got["container"].(map[string]any)["name"]; name != "charly-app" {
-		t.Errorf("venue names %v", name)
+	want := spec.VenueOutput{"container": map[string]any{"driver": "podman", "name": "app", "namespace": "default"},
+		"access": rowAccess()}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("venue %v, want %v", got, want)
+	}
+	out, err := d.status(context.Background(), spec.NodeInput{Identity: "app"})
+	if err != nil || out.Revision != spec.Digest("sha256:"+strings.Repeat("1", 64)) ||
+		out.Admitted != spec.Digest("sha256:"+strings.Repeat("2", 64)) || out.Message != "" {
+		t.Errorf("status %+v, %v", out, err)
 	}
 	for range 2 {
 		if err := to(t, d, "app", "stopped"); err != nil {
@@ -156,7 +214,9 @@ func TestAContainerThatIsNotCharlysIsNeverTouched(t *testing.T) {
 	if _, err := d.run(context.Background(), "create", "--name", name, image, "true"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.status(context.Background(), spec.NodeInput{Identity: "other"}); code(err) != "unavailable" {
+	var said *callerror.Error
+	if _, err := d.status(context.Background(), spec.NodeInput{Identity: "other"}); code(err) != "unavailable" ||
+		!errors.As(err, &said) || said.Said.Identity != "other" {
 		t.Errorf("status of a stranger's container: %v", err)
 	}
 	if _, err := d.venue(context.Background(), spec.NodeInput{Identity: "other"}); code(err) != "unavailable" {
@@ -252,14 +312,91 @@ func TestAStopForcesOnlyWhatDoesNotEndAndSaysSo(t *testing.T) {
 	if err := to(t, d, "polite", "stopped"); err != nil || len(said) != 0 {
 		t.Fatalf("a polite stop: %v, said %v", err, said)
 	}
+	asked := time.Now()
+	for range 2 { // a second stop finds nothing to end, so it says nothing
+		if err := to(t, d, "deaf", "stopped"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// its recorded second, not podman's own ten
+	if took := time.Since(asked); took < time.Second || took > 8*time.Second {
+		t.Errorf("the stop took %s", took)
+	}
+	if len(said) != 1 || said[0].Identity != "deaf" || said[0].Activity != "stop" ||
+		!strings.Contains(string(said[0].Message), "ended by force") {
+		t.Fatalf("a forced stop said %v", said)
+	}
+	// a program that ends by itself with the code of a kill was not forced
+	if _, err := d.run(context.Background(), "create", "--name", "quitter", "--label", labelDeployment+"=quitter",
+		"--label", labelStopTimeout+"=20s", image, "sh", "-c", "trap 'exit 137' TERM; while true; do sleep 0.1; done"); err != nil {
+		t.Fatal(err)
+	}
+	for _, target := range []string{"running", "stopped"} {
+		if err := to(t, d, "quitter", target); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(said) != 1 {
+		t.Fatalf("a program that quit said %v", said[1:])
+	}
 	if err := to(t, d, "deaf", "absent"); err != nil {
 		t.Fatal(err)
 	}
-	if len(said) != 1 || said[0].Identity != "deaf" || !strings.Contains(string(said[0].Message), "ended by force") {
-		t.Fatalf("a forced stop said %v", said)
-	}
 	if s := state(t, d, "deaf"); s != "absent" {
 		t.Fatalf("after absent: %s", s)
+	}
+}
+
+// A log ends with what is written, unless it follows; and both streams reach the caller one chunk at a time.
+func TestALogFollowsOnlyWhereAsked(t *testing.T) {
+	d := liveDriver(t)
+	create(t, d, "slow", "sh", "-c", "echo one; sleep 3; echo two")
+	if err := to(t, d, "slow", "running"); err != nil {
+		t.Fatal(err)
+	}
+	read := func(follow bool) string {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		said := ""
+		if err := d.log(ctx, spec.LogInput{Identity: "slow", Follow: follow}, func(w spec.StreamWire) error {
+			said += string(w.Chunk.Data)
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return said
+	}
+	if said := read(true); said != "one\ntwo\n" {
+		t.Errorf("a follow said %q", said)
+	}
+	create(t, d, "busy", "sh", "-c", "for i in $(seq 500); do echo o; echo e >&2; done; sleep 300")
+	if err := to(t, d, "busy", "running"); err != nil {
+		t.Fatal(err)
+	}
+	chunks := 0 // the race detector fails the test where two streams hand on at once
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if err := d.log(ctx, spec.LogInput{Identity: "busy"}, func(spec.StreamWire) error {
+		chunks++
+		return nil
+	}); err != nil {
+		t.Fatalf("a log of a running container: %v", err)
+	}
+}
+
+// The venue is that of the isolation the container records (D-VENUE-2).
+func TestAMicroVMContainerHasItsVenue(t *testing.T) {
+	d := liveDriver(t)
+	if _, err := d.run(context.Background(), "create", "--name", "deep", "--label", labelDeployment+"=deep",
+		"--label", labelIsolation+"=microvm", image, "true"); err != nil {
+		t.Fatal(err)
+	}
+	got, err := d.venue(context.Background(), spec.NodeInput{Identity: "deep"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(got, venueOf("deep", "microvm")) {
+		t.Errorf("venue %v", got)
 	}
 }
 
@@ -368,10 +505,11 @@ func TestTheDriverAsksCoreForHostPaths(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"XDG_DATA_HOME=/at/$XDG_DATA_HOME", "DBUS_SESSION_BUS_ADDRESS=unix:path=/at/$XDG_RUNTIME_DIR/bus"} {
-		if !slices.Contains(env, want) {
-			t.Errorf("no %s in %v", want, env)
-		}
+	want := []string{"PATH=/usr/bin:/usr/sbin:/bin", "HOME=/at/~/", "XDG_RUNTIME_DIR=/at/$XDG_RUNTIME_DIR",
+		"XDG_DATA_HOME=/at/$XDG_DATA_HOME", "XDG_CONFIG_HOME=/at/$XDG_CONFIG_HOME",
+		"DBUS_SESSION_BUS_ADDRESS=unix:path=/at/$XDG_RUNTIME_DIR/bus"}
+	if !slices.Equal(env, want) {
+		t.Errorf("environment %v, want %v", env, want)
 	}
 }
 
@@ -398,8 +536,54 @@ func TestTheRowIsTheDriverTables(t *testing.T) {
 	if row.Subsystem != "pod" || newDriver().tool != "/usr/bin/"+string(row.Tool) {
 		t.Errorf("row %+v, tool %s", row, newDriver().tool)
 	}
-	if got := accesses(); len(got) != len(row.Access) || len(got) == 0 {
+	if got := accesses(""); !reflect.DeepEqual(got, rowAccess()) || len(got) == 0 {
 		t.Errorf("accesses %v of row %v", got, row.Access)
+	}
+}
+
+// rowAccess is the accesses of the driver row as a venue carries them.
+func rowAccess() []any {
+	out := []any{}
+	for _, a := range row.Access {
+		out = append(out, a)
+	}
+	return out
+}
+
+// A microVM venue serves no `exec` (D-VENUE-2); no other isolation takes an access away.
+func TestAMicroVMVenueServesNoExec(t *testing.T) {
+	for isolation, exec := range map[string]bool{"": true, "userns": true, "microvm": false} {
+		out := venueOf("web.db", isolation)
+		at := out["container"].(map[string]any)
+		if said, _ := at["isolation"].(string); said != isolation || at["name"] != "web--db" {
+			t.Errorf("%q: container %v", isolation, at)
+		}
+		got := out["access"].([]any)
+		has := slices.ContainsFunc(got, func(a any) bool { return fmt.Sprint(a) == "exec" })
+		if has != exec || len(got) < len(row.Access)-1 {
+			t.Errorf("%q: accesses %v", isolation, got)
+		}
+	}
+}
+
+// A stop was forced where it took the whole wait and what is left, if anything, died of SIGKILL.
+func TestForcedIsAWholeWaitAndAKill(t *testing.T) {
+	killed, clean := &container{}, &container{}
+	killed.State.ExitCode = 137
+	for name, c := range map[string]struct {
+		took  time.Duration
+		after *container
+		want  bool
+	}{
+		"killed":           {2 * time.Second, killed, true},
+		"gone after it":    {2 * time.Second, nil, true},
+		"ended at once":    {time.Second / 10, killed, false},
+		"gone at once":     {time.Second / 10, nil, false},
+		"ended on its own": {2 * time.Second, clean, false},
+	} {
+		if got := forced(c.took, time.Second, c.after); got != c.want {
+			t.Errorf("%s: %v", name, got)
+		}
 	}
 }
 
@@ -414,6 +598,9 @@ func TestEveryContainerStateHasADeploymentState(t *testing.T) {
 		out := stateOf(c)
 		if string(out.State) != want {
 			t.Errorf("%s: %s, want %s", status, out.State, want)
+		}
+		if want != "failed" && out.Message != "" {
+			t.Errorf("%s: a clean end says %q", status, out.Message)
 		}
 		if want == "failed" && out.Message != "podman says removing" {
 			t.Errorf("an unknown state says %q", out.Message)
@@ -440,6 +627,15 @@ func TestAMalformedStopTimeoutIsInternal(t *testing.T) {
 	}
 }
 
+// A container is a foreign name of its deployment: the identity with each dot written `--` (D-NEST-4).
+func TestTheContainerIsNamedAfterTheDeployment(t *testing.T) {
+	for identity, want := range map[spec.Ref]string{"app": "app", "web.proxy": "web--proxy", "a.b.c": "a--b--c"} {
+		if got := containerName(identity); got != want {
+			t.Errorf("%s: %s, want %s", identity, got, want)
+		}
+	}
+}
+
 // `inspect` answers the one container of the deployment, or the call fails.
 func TestOnlyTheOneContainerOfTheDeploymentIsRead(t *testing.T) {
 	own := `{"Config":{"Labels":{"charly.deployment":"app"}}}`
@@ -456,7 +652,7 @@ func TestOnlyTheOneContainerOfTheDeploymentIsRead(t *testing.T) {
 // A stop waits the recorded time, 90 seconds where none is, and podman takes whole seconds (D-DEP-12).
 func TestAStopWaitsItsTimeoutInWholeSeconds(t *testing.T) {
 	for said, want := range map[string]string{"": "90", "1s": "1", "1500ms": "2", "2m": "120"} {
-		if _, seconds, err := stopWait("charly-app", map[string]string{labelStopTimeout: said}); err != nil || seconds != want {
+		if _, seconds, err := stopWait("app", map[string]string{labelStopTimeout: said}); err != nil || seconds != want {
 			t.Errorf("%q: %s, %v, want %s", said, seconds, err, want)
 		}
 	}
@@ -502,6 +698,10 @@ func TestAMalformedStopTimeoutKeepsTheContainer(t *testing.T) {
 	if _, err := d.run(context.Background(), "create", "--name", name, "--label", labelDeployment+"=soon",
 		"--label", labelStopTimeout+"=soon", image, "sleep", "300"); err != nil {
 		t.Fatal(err)
+	}
+	// a container that does not run has nothing to end, so its stop time is not read
+	if err := to(t, d, "soon", "stopped"); err != nil {
+		t.Errorf("stopped, before it ran: %v", err)
 	}
 	if err := to(t, d, "soon", "running"); err != nil {
 		t.Fatal(err)

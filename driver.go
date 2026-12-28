@@ -25,6 +25,8 @@ const (
 	labelAdmitted   = "charly.admitted"
 	// labelStopTimeout is the longest `stop_timeout` of the stack's services, which `realize` records.
 	labelStopTimeout = "charly.stop_timeout"
+	// labelIsolation is the `isolation` of the stack, which `realize` records.
+	labelIsolation = "charly.isolation"
 )
 
 // stopTimeout is how long a stop waits before it ends what still runs by force, where no service states one
@@ -131,8 +133,17 @@ func (d *driver) run(ctx context.Context, args ...string) (string, error) {
 	return strings.TrimSpace(out.String()), nil
 }
 
-// containerName is the name of the container of a deployment.
-func containerName(identity spec.Ref) string { return "charly-" + string(identity) }
+// concerning names the deployment an error of a call is about (D-PROTO-7).
+func concerning(identity spec.Ref, err *error) {
+	var said *callerror.Error
+	if errors.As(*err, &said) && said.Said.Identity == "" {
+		said.Said.Identity = identity
+	}
+}
+
+// containerName is the name of the container of a deployment: a foreign name, the identity with each dot written
+// `--` (D-NEST-4).
+func containerName(identity spec.Ref) string { return strings.ReplaceAll(string(identity), ".", "--") }
 
 // A container is what `inspect` says of one.
 type container struct {
@@ -181,7 +192,8 @@ func ownContainer(identity spec.Ref, out string) (*container, error) {
 }
 
 // transition moves a deployment to `running`, `stopped` or `absent`. A target it is in already is reached.
-func (d *driver) transition(ctx context.Context, in spec.TransitionInput) error {
+func (d *driver) transition(ctx context.Context, in spec.TransitionInput) (err error) {
+	defer concerning(in.Identity, &err)
 	switch in.To {
 	case "running", "stopped", "absent":
 	default:
@@ -205,8 +217,6 @@ func (d *driver) transition(ctx context.Context, in spec.TransitionInput) error 
 		switch {
 		case c == nil:
 			return callerror.Errorf("not_found", "%s is not realized, so it cannot run", in.Identity)
-		case c.State.Status == "running":
-			return nil
 		case c.State.Status == "paused":
 			_, err = d.run(ctx, "container", "unpause", name)
 		default:
@@ -238,19 +248,27 @@ func (d *driver) end(ctx context.Context, identity spec.Ref, c *container) error
 	if err != nil {
 		return err
 	}
+	asked := time.Now()
 	if _, err := d.run(ctx, "container", "stop", "--time", seconds, name); err != nil {
 		return err
 	}
+	took := time.Since(asked)
 	after, err := d.inspect(ctx, identity)
 	if err != nil {
 		return err
 	}
-	// 128 + SIGKILL: podman had to kill what did not end on its own.
-	if after != nil && after.State.ExitCode == 137 {
+	if forced(took, wait, after) {
 		return d.report(ctx, spec.Event{Identity: identity, Activity: "stop",
 			Message: spec.Text("still ran after " + wait.String() + ", so it was ended by force")})
 	}
 	return nil
+}
+
+// forced says whether a stop ended the container by force: it took the whole wait, and the container, where
+// there still is one, died of SIGKILL (128 + 9). The exit code alone is not enough: a program may end with it
+// by itself.
+func forced(took, wait time.Duration, after *container) bool {
+	return took >= wait && (after == nil || after.State.ExitCode == 137)
 }
 
 // stopWait is how long a stop of the container waits, and the same in the whole seconds podman takes: a part
@@ -267,7 +285,8 @@ func stopWait(name string, labels map[string]string) (time.Duration, string, err
 }
 
 // status reports the state of a deployment's container.
-func (d *driver) status(ctx context.Context, in spec.NodeInput) (spec.StatusOutput, error) {
+func (d *driver) status(ctx context.Context, in spec.NodeInput) (_ spec.StatusOutput, err error) {
+	defer concerning(in.Identity, &err)
 	c, err := d.inspect(ctx, in.Identity)
 	if err != nil {
 		return spec.StatusOutput{}, err
@@ -302,7 +321,8 @@ func stateOf(c *container) spec.StatusOutput {
 }
 
 // venue says where a command for the deployment runs: the container of the driver row's accesses (D-DRV-3).
-func (d *driver) venue(ctx context.Context, in spec.NodeInput) (spec.VenueOutput, error) {
+func (d *driver) venue(ctx context.Context, in spec.NodeInput) (_ spec.VenueOutput, err error) {
+	defer concerning(in.Identity, &err)
 	c, err := d.inspect(ctx, in.Identity)
 	if err != nil {
 		return nil, err
@@ -310,14 +330,21 @@ func (d *driver) venue(ctx context.Context, in spec.NodeInput) (spec.VenueOutput
 	if c == nil {
 		return nil, callerror.Errorf("not_found", "%s is not realized, so it has no venue", in.Identity)
 	}
-	return spec.VenueOutput{
-		"container": map[string]any{"driver": word, "name": containerName(in.Identity), "namespace": "default"},
-		"access":    accesses(),
-	}, nil
+	return venueOf(in.Identity, c.Config.Labels[labelIsolation]), nil
+}
+
+// venueOf is the venue of a deployment's container under its stack's isolation.
+func venueOf(identity spec.Ref, isolation string) spec.VenueOutput {
+	at := map[string]any{"driver": word, "name": containerName(identity), "namespace": "default"}
+	if isolation != "" {
+		at["isolation"] = isolation
+	}
+	return spec.VenueOutput{"container": at, "access": accesses(isolation)}
 }
 
 // log hands on what the container has written, and with `follow` what it writes, stdout and stderr apart.
-func (d *driver) log(ctx context.Context, in spec.LogInput, arm sdk.Arm) error {
+func (d *driver) log(ctx context.Context, in spec.LogInput, arm sdk.Arm) (err error) {
+	defer concerning(in.Identity, &err)
 	c, err := d.inspect(ctx, in.Identity)
 	if err != nil {
 		return err
@@ -358,11 +385,14 @@ func (w *armWriter) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-// accesses are the accesses of the venue of a deployment this driver creates: its row's (D-DRV-3).
-func accesses() []any {
-	out := make([]any, len(row.Access))
-	for i, a := range row.Access {
-		out[i] = a
+// accesses are the accesses of the venue of a deployment this driver creates: its row's (D-DRV-3), without
+// `exec` under `isolation: microvm` (D-VENUE-2).
+func accesses(isolation string) []any {
+	out := []any{}
+	for _, a := range row.Access {
+		if a != "exec" || isolation != "microvm" {
+			out = append(out, a)
+		}
 	}
 	return out
 }

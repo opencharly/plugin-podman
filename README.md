@@ -11,18 +11,19 @@ The plugin of the driver word `podman`. charly does not carry this plugin, so it
   - name the container, so that charly runs commands in it;
   - show what it has written to its log.
 
-It cannot create the container yet. That step, `realize`, waits for charly to hand the driver a built image
-(opencharly/charly#1772), so a deployment has a container only if something else made it.
+It does not create the container: it serves no `realize`, so a deployment has a container only if something else made
+it.
 
-The driver acts only on the container named `charly-<deployment>` that carries the label
-`charly.deployment=<deployment>`; it leaves every other container alone. It runs `/usr/bin/podman` as the user that
-charly runs as, and asks charly where that user's folders are: a moved data folder moves podman's store with it.
+The driver acts only on the deployment's container: the one named as the deployment, with each dot written `--`
+(`web.proxy` is `web--proxy`), that carries the label `charly.deployment=<deployment>`. It leaves every other
+container alone. It runs `/usr/bin/podman` as the user that charly runs as, and asks charly where that user's folders
+are: a moved data folder moves podman's store with it.
 
 ## With charly
 
 charly carries no driver of this plugin, so no `pod` deployment runs on it. A machine's own settings, the local
-document `~/.config/charly/charly.yml`, name the driver of its `pod` deployments; `podman` is the name used when they
-name none.
+document `~/.config/charly/charly.yml`, name the driver of its `pod` deployments. The default there is the word
+`podman`, for which charly carries no driver.
 
 Full reference: https://opencharly.ai
 
