@@ -14,9 +14,11 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
+	"github.com/opencharly/plugin-podman/params"
 	"github.com/opencharly/sdk"
 	"github.com/opencharly/spec/callerror"
 	"github.com/opencharly/spec/spec"
@@ -406,6 +408,17 @@ func (d *driver) unprovide(ctx context.Context, identity spec.Ref, keep []string
 	return nil
 }
 
+// duration writes a wait as a `#Duration`, in the whole seconds or milliseconds it is, and nothing for none.
+func duration(wait time.Duration) spec.Duration {
+	switch {
+	case wait <= 0:
+		return ""
+	case wait%time.Second == 0:
+		return spec.Duration(strconv.FormatInt(int64(wait/time.Second), 10) + "s")
+	}
+	return spec.Duration(strconv.FormatInt(wait.Milliseconds(), 10) + "ms")
+}
+
 // value is the value of a secret bound to the deployment of the call.
 func (d *driver) value(ctx context.Context, name spec.Name) (string, error) {
 	said, err := d.secret(ctx, name)
@@ -498,12 +511,13 @@ func (d *driver) realize(ctx context.Context, in spec.RealizeInput, _ sdk.Arm) (
 			return none, err
 		}
 	}
+	// The record stands before the container it describes does.
+	if err := d.write(ctx, in.Identity, params.Record{Revision: digest, Stop_timeout: duration(p.image.stopTimeout)}); err != nil {
+		return none, err
+	}
 	// No engine that charly drives starts a deployment by itself (D-DEP-11).
 	args := []string{"container", "create", "--name", name, "--restart", "no",
-		"--label", labelDeployment + "=" + string(in.Identity), "--label", labelRevision + "=" + string(digest)}
-	if p.image.stopTimeout > 0 {
-		args = append(args, "--label", labelStopTimeout+"="+p.image.stopTimeout.String())
-	}
+		"--label", labelDeployment + "=" + string(in.Identity)}
 	for _, m := range p.mount {
 		args = append(args, "--mount", m.option(home))
 	}

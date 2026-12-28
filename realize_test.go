@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/opencharly/plugin-podman/params"
+	"github.com/opencharly/sdk"
 	"github.com/opencharly/spec/callerror"
 	"github.com/opencharly/spec/spec"
 )
@@ -133,9 +135,15 @@ func TestADeploymentIsRealizedFromItsImage(t *testing.T) {
 		t.Errorf("the write did not reach the volume: %v", err)
 	}
 	kept, err := d.run(context.Background(), "container", "inspect", "--format",
-		`{{index .Config.Labels "charly.stop_timeout"}} {{.HostConfig.RestartPolicy.Name}}`, "web--app")
-	if err != nil || kept != "2s no" {
-		t.Errorf("labels and restart: %q, %v", kept, err)
+		`{{.HostConfig.RestartPolicy.Name}}`, "web--app")
+	if err != nil || kept != "no" {
+		t.Errorf("restart: %q, %v", kept, err)
+	}
+	// The record says what was realized, as the schema has it.
+	held, err := d.read(context.Background(), "web.app")
+	admitted, admitErr := d.admit(context.Background(), spec.AdmitInput(in))
+	if err != nil || admitErr != nil || held.Stop_timeout != "2s" || held.Revision != admitted.Revision {
+		t.Errorf("record %+v, admitted %+v: %v, %v", held, admitted, err, admitErr)
 	}
 
 	// A second realization replaces the container; its volumes stay.
@@ -534,5 +542,44 @@ func TestTheRevisionIsTheDigestOfTheInput(t *testing.T) {
 		if other := of(change); other == same {
 			t.Errorf("%s has the revision %s too", what, other)
 		}
+	}
+}
+
+// The record is the plugin's own shape, and every wait it writes is a `#Duration`.
+func TestTheRecordIsTheSchemas(t *testing.T) {
+	v, err := sdk.NewSchemaValidator(os.DirFS("."), "schema")
+	if err != nil {
+		t.Fatal(err)
+	}
+	revision := spec.Digest("sha256:" + strings.Repeat("1", 64))
+	for wait, want := range map[time.Duration]spec.Duration{
+		0: "", 2 * time.Second: "2s", 90 * time.Second: "90s", 1500 * time.Millisecond: "1500ms", 2 * time.Hour: "7200s",
+	} {
+		said := duration(wait)
+		if said != want {
+			t.Errorf("%v: %q, want %q", wait, said, want)
+		}
+		if err := v.Validate("#Record", params.Record{Revision: revision, Stop_timeout: said}); err != nil {
+			t.Errorf("%v: %v", wait, err)
+		}
+	}
+	if v.Validate("#Record", params.Record{}) == nil {
+		t.Error("a record without a revision")
+	}
+}
+
+// A realization whose record cannot be written starts nothing.
+func TestARecordThatCannotBeWrittenStartsNothing(t *testing.T) {
+	d := liveDriver(t)
+	dir, digest := artifactOf(t, d)
+	stands(d, dir, nil)
+	d.write = func(context.Context, spec.Ref, params.Record) error {
+		return callerror.Errorf("unavailable", "the state root is full")
+	}
+	if _, err := d.realize(context.Background(), input("app", digest), nil); code(err) != "unavailable" {
+		t.Errorf("realize: %v", err)
+	}
+	if s := state(t, d, "app"); s != "absent" {
+		t.Errorf("after it: %s", s)
 	}
 }
