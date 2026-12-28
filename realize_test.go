@@ -1,0 +1,538 @@
+package podman
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/opencharly/spec/callerror"
+	"github.com/opencharly/spec/spec"
+)
+
+// artifactOf builds an image with the labels of a box and answers the directory the `artifact` store would give
+// for it: an OCI image layout, read-only, with its digest.
+func artifactOf(t *testing.T, d *driver, labels ...string) (spec.Directory, spec.Digest) {
+	t.Helper()
+	ctx := context.Background()
+	context_ := t.TempDir()
+	file := "FROM " + image + "\n"
+	for _, label := range labels {
+		file += "LABEL " + label + "\n"
+	}
+	file += `CMD ["sleep", "300"]` + "\n"
+	if err := os.WriteFile(filepath.Join(context_, "Containerfile"), []byte(file), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.run(ctx, "build", "--quiet", "--format", "oci", "-t", "localhost/box", context_); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(t.TempDir(), "layout")
+	if _, err := d.run(ctx, "save", "--quiet", "--format", "oci-dir", "-o", dir, "localhost/box"); err != nil {
+		t.Fatal(err)
+	}
+	digest, err := d.run(ctx, "image", "inspect", "--format", "{{.Digest}}", "localhost/box")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.run(ctx, "image", "rm", "localhost/box"); err != nil {
+		t.Fatal(err)
+	}
+	return spec.Directory(dir), spec.Digest(digest)
+}
+
+// stands gives a driver the two stores of core a realization reads.
+func stands(d *driver, dir spec.Directory, secrets map[spec.Name]string) {
+	d.artifact = func(context.Context, spec.Digest) (spec.Directory, error) { return dir, nil }
+	d.secret = func(_ context.Context, name spec.Name) (spec.Base64, error) {
+		value, ok := secrets[name]
+		if !ok {
+			return "", callerror.Errorf("not_found", "no secret %s", name)
+		}
+		return spec.Base64(base64.StdEncoding.EncodeToString([]byte(value))), nil
+	}
+}
+
+// inside runs a command in the container of a deployment.
+func inside(t *testing.T, d *driver, identity string, command ...string) string {
+	t.Helper()
+	out, err := d.run(context.Background(), append([]string{"exec", containerName(spec.Ref(identity))}, command...)...)
+	if err != nil {
+		return "error: " + err.Error()
+	}
+	return out
+}
+
+func input(identity string, digest spec.Digest) spec.RealizeInput {
+	return spec.RealizeInput{Identity: spec.Ref(identity), Body: spec.Opaque{}, Binding: []spec.Binding{},
+		Artifact: spec.WireArtifactRef{Form: "image", Digest: digest}}
+}
+
+func TestADeploymentIsRealizedFromItsImage(t *testing.T) {
+	d := liveDriver(t)
+	dir, digest := artifactOf(t, d,
+		`ai.opencharly.service='{"web":{"stop_timeout":"2s"},"db":{"stop_timeout":"1s"},"job":{}}'`,
+		`ai.opencharly.mount='[{"name":"data","path":"~/data","writable":true},{"name":"ro","path":"/ro","writable":false}]'`)
+	stands(d, dir, map[spec.Name]string{"api-key": "s3cret"})
+	data, ro := t.TempDir(), t.TempDir()
+	if _, err := d.run(context.Background(), "volume", "create", "charly-test-engine"); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		ctx := context.Background()
+		for _, args := range [][]string{{"volume", "rm", "--all", "--force"}, {"secret", "rm", "--all"}} {
+			if _, err := d.run(ctx, args...); err != nil {
+				t.Errorf("cleaning the store: %v", err)
+			}
+		}
+	})
+	in := input("web.app", digest)
+	in.Body = spec.Opaque{"mount": map[string]any{"named": map[string]any{"path": "/named", "name": "v"}}}
+	in.Volume = map[string]spec.VolumePlace{"data": {Directory: spec.Directory(data)}, "ro": {Directory: spec.Directory(ro)},
+		"named": {EngineVolume: "charly-test-engine"}}
+	in.Binding = []spec.Binding{
+		{"name": "GREETING", "env": map[string]any{"value": "hello there"}},
+		{"name": "api-key", "secret": map[string]any{}},
+	}
+	admitted, err := d.admit(context.Background(), spec.AdmitInput(in))
+	if err != nil || admitted.Revision == "" {
+		t.Fatalf("admit %+v, %v", admitted, err)
+	}
+	if s := state(t, d, "web.app"); s != "absent" {
+		t.Fatalf("admit had an effect: %s", s)
+	}
+	out, err := d.realize(context.Background(), in, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if at, _ := out.Venue["container"].(map[string]any); at["name"] != "web--app" {
+		t.Errorf("venue %v", out.Venue)
+	}
+	status, err := d.status(context.Background(), spec.NodeInput{Identity: "web.app"})
+	if err != nil || status.State != "running" || status.Revision != admitted.Revision {
+		t.Errorf("status %+v, %v", status, err)
+	}
+	for command, want := range map[string]string{
+		"echo $GREETING":                        "hello there",
+		"echo $API_KEY":                         "s3cret",
+		"echo x > /root/data/f && echo written": "written",
+		"echo x > /named/f && echo written":     "written",
+		"echo x > /ro/f 2>/dev/null || echo ro": "ro",
+		"ip route | grep -c ^default":           "1",
+	} {
+		if got := inside(t, d, "web.app", "sh", "-c", command); got != want {
+			t.Errorf("%s: %q, want %q", command, got, want)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(data, "f")); err != nil {
+		t.Errorf("the write did not reach the volume: %v", err)
+	}
+	kept, err := d.run(context.Background(), "container", "inspect", "--format",
+		`{{index .Config.Labels "charly.stop_timeout"}} {{.HostConfig.RestartPolicy.Name}}`, "web--app")
+	if err != nil || kept != "2s no" {
+		t.Errorf("labels and restart: %q, %v", kept, err)
+	}
+
+	// A second realization replaces the container; its volumes stay.
+	in.Binding = []spec.Binding{}
+	if _, err := d.realize(context.Background(), in, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := inside(t, d, "web.app", "sh", "-c", "cat /named/f; echo ${API_KEY:-none}"); got != "x\nnone" {
+		t.Errorf("after the second realization: %q", got)
+	}
+	if err := to(t, d, "web.app", "absent"); err != nil {
+		t.Fatal(err)
+	}
+	if left, err := d.run(context.Background(), "secret", "ls", "--format", "{{.Name}}"); err != nil || left != "" {
+		t.Errorf("secrets left: %q, %v", left, err)
+	}
+}
+
+func TestANetworkIsProvidedAndUsed(t *testing.T) {
+	d := liveDriver(t)
+	dir, digest := artifactOf(t, d, `ai.opencharly.service='{"web":{"stop_timeout":"1s"}}'`)
+	stands(d, dir, nil)
+	t.Cleanup(func() {
+		ctx := context.Background()
+		for _, args := range [][]string{{"container", "rm", "--all", "--force"}, {"network", "rm", "--force", "charly-test-net"}} {
+			if _, err := d.run(ctx, args...); err != nil {
+				t.Errorf("cleaning the store: %v", err)
+			}
+		}
+	})
+	d.global = append(d.global, "--network-config-dir", t.TempDir())
+	server := input("srv", digest)
+	server.Body = spec.Opaque{"provide": map[string]any{"network": map[string]any{"test-net": map[string]any{}}}}
+	user := input("use", digest)
+	user.Binding = []spec.Binding{{"name": "test-net", "network": map[string]any{}}}
+	for _, in := range []spec.RealizeInput{server, user} {
+		if _, err := d.realize(context.Background(), in, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	inside(t, d, "srv", "sh", "-c", "mkdir /w && echo hello >/w/i && httpd -p 80 -h /w")
+	if got := inside(t, d, "use", "sh", "-c", "for i in 1 2 3 4 5; do wget -qO- -T 2 http://srv/i && break; sleep 1; done"); got != "hello" {
+		t.Errorf("the user of the network: %q", got)
+	}
+	// Every pod keeps its way out, with a bound network or with none (D-HW-1).
+	if _, err := d.realize(context.Background(), input("lone", digest), nil); err != nil {
+		t.Fatal(err)
+	}
+	for _, identity := range []string{"use", "lone"} {
+		if got := inside(t, d, identity, "sh", "-c", "ip route | grep -c ^default"); got != "1" {
+			t.Errorf("the default routes of %s: %q", identity, got)
+		}
+	}
+	internal, err := d.run(context.Background(), "network", "inspect", "--format", "{{.Internal}}", "charly-test-net")
+	if err != nil || internal != "false" {
+		t.Errorf("the network is internal: %q, %v", internal, err)
+	}
+	for _, identity := range []string{"use", "srv"} {
+		if err := to(t, d, identity, "absent"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if there, err := d.exists(context.Background(), "network", "charly-test-net"); err != nil || there {
+		t.Errorf("the network outlived its provider: %v, %v", there, err)
+	}
+}
+
+func TestANetworkOfADeploymentGoesWithIt(t *testing.T) {
+	d := liveDriver(t)
+	dir, digest := artifactOf(t, d, `ai.opencharly.service='{"web":{"stop_timeout":"1s"}}'`)
+	stands(d, dir, nil)
+	d.global = append(d.global, "--network-config-dir", t.TempDir())
+	t.Cleanup(func() {
+		for _, args := range [][]string{{"container", "rm", "--all", "--force"}, {"network", "prune", "--force"}} {
+			if _, err := d.run(context.Background(), args...); err != nil {
+				t.Errorf("cleaning the store: %v", err)
+			}
+		}
+	})
+	there := func() bool {
+		is, err := d.exists(context.Background(), "network", "charly-test-gone")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return is
+	}
+	provides := spec.Opaque{"provide": map[string]any{"network": map[string]any{"test-gone": map[string]any{}}}}
+	in := input("srv", digest)
+	in.Body = provides
+	for range 2 {
+		if _, err := d.realize(context.Background(), in, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	other := input("other", digest)
+	other.Body = provides
+	if _, err := d.admit(context.Background(), spec.AdmitInput(other)); code(err) != "unmet" {
+		t.Errorf("admit, the network of another: %v", err)
+	}
+	if _, err := d.realize(context.Background(), other, nil); code(err) != "unmet" {
+		t.Errorf("a second deployment provides the network of the first: %v", err)
+	}
+	// A node that binds the network it provides is on it once.
+	in.Binding = []spec.Binding{{"name": "test-gone", "network": map[string]any{}}}
+	if _, err := d.realize(context.Background(), in, nil); err != nil {
+		t.Errorf("a node bound to its own network: %v", err)
+	}
+	in.Binding = nil
+	// While another pod is on it, it cannot be dropped, and nothing changes.
+	user := input("use", digest)
+	user.Binding = []spec.Binding{{"name": "test-gone", "network": map[string]any{}}}
+	if _, err := d.realize(context.Background(), user, nil); err != nil {
+		t.Fatal(err)
+	}
+	dropped := input("srv", digest)
+	if _, err := d.admit(context.Background(), spec.AdmitInput(dropped)); code(err) != "unmet" {
+		t.Errorf("admit, a network in use: %v", err)
+	}
+	if _, err := d.realize(context.Background(), dropped, nil); code(err) != "unmet" {
+		t.Errorf("realize, a network in use: %v", err)
+	}
+	if s := state(t, d, "srv"); s != "running" {
+		t.Errorf("the provider after a refusal: %s", s)
+	}
+	// A network podman does not have is refused before the container goes.
+	missing := input("use", digest)
+	missing.Binding = []spec.Binding{{"name": "nowhere", "network": map[string]any{}}}
+	if _, err := d.realize(context.Background(), missing, nil); code(err) != "unmet" {
+		t.Errorf("a network that is not there: %v", err)
+	}
+	if s := state(t, d, "use"); s != "running" {
+		t.Errorf("the user after a refusal: %s", s)
+	}
+	if err := to(t, d, "use", "absent"); err != nil {
+		t.Fatal(err)
+	}
+	// The next realization provides it no more.
+	in.Body = spec.Opaque{}
+	if _, err := d.realize(context.Background(), in, nil); err != nil {
+		t.Fatal(err)
+	}
+	if there() {
+		t.Error("the network outlived the realization that stopped providing it")
+	}
+	// A realization that failed after it made the network leaves it, and `absent` removes it without a container.
+	if err := d.provide(context.Background(), "half", []string{"charly-test-gone"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := to(t, d, "half", "absent"); err != nil {
+		t.Fatal(err)
+	}
+	if there() {
+		t.Error("the network outlived `absent`")
+	}
+}
+
+func TestWhatCannotBeRealizedIsRefusedBeforeAnyEffect(t *testing.T) {
+	d := newDriver()
+	for what, change := range map[string]func(*spec.RealizeInput){
+		"inside another": func(in *spec.RealizeInput) { in.Parent = spec.VenueOutput{"container": map[string]any{}} },
+		"publishes http": func(in *spec.RealizeInput) {
+			in.Body = spec.Opaque{"publish": map[string]any{"http": map[string]any{}}}
+		},
+		"no image": func(in *spec.RealizeInput) { in.Artifact.Digest = "" },
+	} {
+		in := input("app", "sha256:0")
+		change(&in)
+		_, err := d.admit(context.Background(), spec.AdmitInput(in))
+		if err == nil || !strings.Contains(err.Error(), what) {
+			t.Errorf("admit, %s: %v", what, err)
+		}
+		if _, err := d.realize(context.Background(), in, nil); err == nil || !strings.Contains(err.Error(), what) {
+			t.Errorf("realize, %s: %v", what, err)
+		}
+	}
+}
+
+// layout writes an artifact's directory by hand: an OCI image layout of one image with a user and labels.
+func layout(t *testing.T, user string, labels map[string]string) spec.Directory {
+	t.Helper()
+	dir := t.TempDir()
+	write := func(name string, value any) {
+		data, err := json.Marshal(value)
+		if err == nil {
+			err = os.MkdirAll(filepath.Dir(filepath.Join(dir, name)), 0o700)
+		}
+		if err == nil {
+			err = os.WriteFile(filepath.Join(dir, name), data, 0o600)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("blobs/sha256/config", map[string]any{"config": map[string]any{"User": user, "Labels": labels}})
+	write("blobs/sha256/manifest", map[string]any{"config": map[string]any{"digest": "sha256:config"}})
+	write("index.json", map[string]any{"manifests": []any{map[string]any{"digest": "sha256:manifest"}}})
+	return spec.Directory(dir)
+}
+
+func TestAnArtifactThatCannotBeReadIsRefused(t *testing.T) {
+	for what, labels := range map[string]map[string]string{
+		"the label ai.opencharly.service":     {"ai.opencharly.service": "x"},
+		"the label ai.opencharly.mount":       {"ai.opencharly.mount": "x"},
+		"the stop_timeout of the service web": {"ai.opencharly.service": `{"web":{"stop_timeout":"soon"}}`},
+	} {
+		if _, err := readLayout(string(layout(t, "", labels))); err == nil || !strings.Contains(err.Error(), what) {
+			t.Errorf("%s: %v", what, err)
+		}
+	}
+	// The longest stop timeout counts, in whatever order the services are read.
+	several := string(layout(t, "", map[string]string{"ai.opencharly.service": `{"a":{"stop_timeout":"1s"},"b":{"stop_timeout":"3s"},"c":{"stop_timeout":"2s"},"d":{}}`}))
+	for range 50 {
+		if facts, err := readLayout(several); err != nil || facts.stopTimeout != 3*time.Second {
+			t.Fatalf("several services: %v, %v", facts.stopTimeout, err)
+		}
+	}
+	facts, err := readLayout(string(layout(t, "box", map[string]string{"ai.opencharly.home": "/root"})))
+	if err != nil || facts.stopTimeout != 0 || facts.user != "box" {
+		t.Errorf("an image with no label of the stack: %+v, %v", facts, err)
+	}
+	for what, spoil := range map[string]func(string) error{
+		"index.json":            func(dir string) error { return os.Remove(filepath.Join(dir, "index.json")) },
+		"blobs/sha256/manifest": func(dir string) error { return os.Remove(filepath.Join(dir, "blobs/sha256/manifest")) },
+		"blobs/sha256/config":   func(dir string) error { return os.Remove(filepath.Join(dir, "blobs/sha256/config")) },
+		"names 0 images": func(dir string) error {
+			return os.WriteFile(filepath.Join(dir, "index.json"), []byte(`{}`), 0o600)
+		},
+	} {
+		dir := string(layout(t, "", nil))
+		if err := spoil(dir); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := readLayout(dir); code(err) != "unavailable" || !strings.Contains(err.Error(), what) {
+			t.Errorf("%s: %v", what, err)
+		}
+	}
+}
+
+func TestAMountThatCannotBeMadeIsRefused(t *testing.T) {
+	d := liveDriver(t)
+	directory := spec.VolumePlace{Directory: spec.Directory(t.TempDir())}
+	for what, c := range map[string]struct {
+		path  string
+		place spec.VolumePlace
+	}{
+		"has no absolute path":        {"data", directory},
+		"takes no path with a comma":  {"/a,b", directory},
+		"podman has no volume absent": {"/v", spec.VolumePlace{EngineVolume: "absent"}},
+	} {
+		in := input("app", "sha256:0")
+		in.Body = spec.Opaque{"mount": map[string]any{"m": map[string]any{"path": c.path}}}
+		in.Volume = map[string]spec.VolumePlace{"m": c.place}
+		if _, err := d.mounts(context.Background(), in, imageFacts{}); err == nil || !strings.Contains(err.Error(), what) {
+			t.Errorf("%s: %v", what, err)
+		}
+	}
+	// A mount point the image says is only read is mounted so, unless the node writes `writable`.
+	in := input("app", "sha256:0")
+	in.Volume = map[string]spec.VolumePlace{"m": directory}
+	declared := imageFacts{mount: map[string]spec.LabelMount{"m": {Name: "m", Path: "~/d"}}}
+	for writable, want := range map[any]string{nil: ",target=/h/d,ro=true", true: ",target=/h/d"} {
+		in.Body = spec.Opaque{}
+		if writable != nil {
+			in.Body = spec.Opaque{"mount": map[string]any{"m": map[string]any{"writable": writable}}}
+		}
+		all, err := d.mounts(context.Background(), in, declared)
+		if err != nil || len(all) != 1 || !strings.HasSuffix(all[0].option("/h/"), want) {
+			t.Errorf("writable %v: %+v, %v", writable, all, err)
+		}
+	}
+}
+
+func TestTheHomeIsThatOfTheImagesUser(t *testing.T) {
+	d := liveDriver(t)
+	// Only a mount point below `~/` asks for it: a user without one realizes all the same.
+	dir, digest := artifactOf(t, d, "a=b\nUSER 4242")
+	stands(d, dir, nil)
+	in := input("homeless", digest)
+	in.Volume = nil
+	in.Body = spec.Opaque{}
+	if _, err := d.realize(context.Background(), in, nil); err != nil {
+		t.Errorf("a user with no home and no mount below it: %v", err)
+	}
+	if _, err := d.run(context.Background(), "container", "rm", "--force", "homeless"); err != nil {
+		t.Fatal(err)
+	}
+	for user, want := range map[string]string{"": "/root", "nobody": "/home", "65534:65534": "/home"} {
+		if home, err := d.home(context.Background(), image, user); err != nil || home != want {
+			t.Errorf("the home of %q: %q, %v", user, home, err)
+		}
+	}
+	if _, err := d.home(context.Background(), image, "stranger"); code(err) != "invalid" {
+		t.Errorf("a user with no home: %v", err)
+	}
+	if left, err := d.run(context.Background(), "container", "ls", "--all", "--quiet"); err != nil || left != "" {
+		t.Errorf("containers left: %q, %v", left, err)
+	}
+}
+
+func TestABindingThatCannotBeAppliedIsAnError(t *testing.T) {
+	d := liveDriver(t)
+	dir, digest := artifactOf(t, d, `ai.opencharly.service='{"web":{"stop_timeout":"1s"}}'`)
+	stands(d, dir, nil)
+	if _, err := d.realize(context.Background(), input("app", digest), nil); err != nil {
+		t.Fatal(err)
+	}
+	wrong := input("app", digest)
+	wrong.Binding = []spec.Binding{{"name": "N", "env": map[string]any{"value": 1}}}
+	if _, err := d.admit(context.Background(), spec.AdmitInput(wrong)); err == nil {
+		t.Error("admit passes what realize refuses")
+	}
+	for what, binding := range map[string]spec.Binding{
+		"has no text value": {"name": "N", "env": map[string]any{"value": 1}},
+		"no secret lost":    {"name": "lost", "secret": map[string]any{}},
+		"no secret gone":    {"name": "gone", "secret": map[string]any{}},
+	} {
+		in := input("app", digest)
+		in.Binding = []spec.Binding{binding}
+		var said *callerror.Error
+		_, err := d.realize(context.Background(), in, nil)
+		if err == nil || !strings.Contains(err.Error(), what) || !errors.As(err, &said) || said.Said.Identity != "app" {
+			t.Errorf("%s: %v", what, err)
+		}
+	}
+	// What is refused before the container goes has ended nothing.
+	if s := state(t, d, "app"); s != "running" {
+		t.Errorf("a realization that fails ends the container there is: %s", s)
+	}
+	// A name that podman itself reads moves nothing of podman.
+	named := input("app", digest)
+	named.Binding = []spec.Binding{{"name": "XDG_RUNTIME_DIR", "env": map[string]any{"value": "/nonexistent"}}}
+	if _, err := d.realize(context.Background(), named, nil); err != nil {
+		t.Errorf("a variable that podman reads: %v", err)
+	}
+	if got := inside(t, d, "app", "sh", "-c", "echo $XDG_RUNTIME_DIR"); got != "/nonexistent" {
+		t.Errorf("the variable of the pod: %q", got)
+	}
+	d.secret = func(context.Context, spec.Name) (spec.Base64, error) { return "!", nil }
+	if _, err := d.value(context.Background(), "bad"); code(err) != "internal" {
+		t.Errorf("a value that is not base64: %v", err)
+	}
+	d.artifact = func(context.Context, spec.Digest) (spec.Directory, error) {
+		return "", callerror.Errorf("not_found", "no artifact")
+	}
+	if _, err := d.realize(context.Background(), input("app", digest), nil); code(err) != "not_found" {
+		t.Errorf("an image the store does not hold: %v", err)
+	}
+}
+
+func TestOnlyTheDeploymentsSecretsAreForgotten(t *testing.T) {
+	d := liveDriver(t)
+	stands(d, "", map[spec.Name]string{"k": "v"})
+	t.Cleanup(func() {
+		if _, err := d.run(context.Background(), "secret", "rm", "--all"); err != nil {
+			t.Errorf("cleaning the store: %v", err)
+		}
+	})
+	for _, identity := range []spec.Ref{"web", "web.proxy"} {
+		if err := d.keep(context.Background(), identity, "k", "v"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// `absent` of a deployment that has no container removes what is left of it.
+	if err := to(t, d, "web", "absent"); err != nil {
+		t.Fatal(err)
+	}
+	left, err := d.run(context.Background(), "secret", "ls", "--format", "{{.Name}}")
+	if err != nil || left != "web--proxy.k" {
+		t.Errorf("secrets left: %q, %v", left, err)
+	}
+}
+
+// The revision is the digest of the input (D-LAW-7): the same input has the same one, another input another.
+func TestTheRevisionIsTheDigestOfTheInput(t *testing.T) {
+	d := liveDriver(t)
+	dir := layout(t, "", nil)
+	of := func(change func(*spec.RealizeInput)) spec.Digest {
+		in := input("app", "sha256:0")
+		change(&in)
+		d.artifact = func(context.Context, spec.Digest) (spec.Directory, error) { return dir, nil }
+		out, err := d.admit(context.Background(), spec.AdmitInput(in))
+		if err != nil || !strings.HasPrefix(string(out.Revision), "sha256:") || len(out.Revision) != 71 {
+			t.Fatalf("admit %+v, %v", out, err)
+		}
+		return out.Revision
+	}
+	same := of(func(*spec.RealizeInput) {})
+	if again := of(func(*spec.RealizeInput) {}); again != same {
+		t.Errorf("the same input: %s and %s", same, again)
+	}
+	for what, change := range map[string]func(*spec.RealizeInput){
+		"another image":   func(in *spec.RealizeInput) { in.Artifact.Digest = "sha256:1" },
+		"another binding": func(in *spec.RealizeInput) { in.Binding = []spec.Binding{{"name": "A"}} },
+		"another body":    func(in *spec.RealizeInput) { in.Body = spec.Opaque{"a": "b"} },
+	} {
+		if other := of(change); other == same {
+			t.Errorf("%s has the revision %s too", what, other)
+		}
+	}
+}

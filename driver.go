@@ -25,7 +25,8 @@ const (
 	labelAdmitted   = "charly.admitted"
 	// labelStopTimeout is the longest `stop_timeout` of the stack's services, which `realize` records.
 	labelStopTimeout = "charly.stop_timeout"
-	// labelIsolation is the `isolation` of the stack, which `realize` records.
+	// labelIsolation is the `isolation` of the stack. No method of this driver writes it yet: a stack with an
+	// isolation need is not realized without `grant`.
 	labelIsolation = "charly.isolation"
 )
 
@@ -48,6 +49,10 @@ type driver struct {
 	report func(context.Context, spec.Event) error
 	// hostPath asks core where a host path is (D-PROTO-24).
 	hostPath func(context.Context, spec.HostPath) (spec.Directory, error)
+	// artifact asks core for the directory that holds a built image (D-PROTO-22).
+	artifact func(context.Context, spec.Digest) (spec.Directory, error)
+	// secret asks core for the value of a secret bound to the deployment of the call (D-ROLE-7).
+	secret func(context.Context, spec.Name) (spec.Base64, error)
 }
 
 func newDriver() *driver {
@@ -69,6 +74,28 @@ func newDriver() *driver {
 				return "", err
 			}
 			return value.HostPath, nil
+		},
+		artifact: func(ctx context.Context, digest spec.Digest) (spec.Directory, error) {
+			executor, err := core(ctx)
+			if err != nil {
+				return "", err
+			}
+			value, err := executor.Get(ctx, spec.StoreKeyWire{Artifact: digest})
+			if err != nil {
+				return "", err
+			}
+			return value.Artifact, nil
+		},
+		secret: func(ctx context.Context, name spec.Name) (spec.Base64, error) {
+			executor, err := core(ctx)
+			if err != nil {
+				return "", err
+			}
+			value, err := executor.Get(ctx, spec.StoreKeyWire{Secret: name})
+			if err != nil {
+				return "", err
+			}
+			return value.Secret, nil
 		}}
 }
 
@@ -160,16 +187,8 @@ type container struct {
 // container that carries the name but not the identity: that one is not charly's to act on.
 func (d *driver) inspect(ctx context.Context, identity spec.Ref) (*container, error) {
 	name := containerName(identity)
-	exists, err := d.command(ctx, "container", "exists", name)
-	if err != nil {
+	if there, err := d.exists(ctx, "container", name); err != nil || !there {
 		return nil, err
-	}
-	if err := exists.Run(); err != nil {
-		var exit *exec.ExitError
-		if errors.As(err, &exit) && exit.ExitCode() == 1 {
-			return nil, nil
-		}
-		return nil, failed(ctx, "podman container exists "+name, err, "")
 	}
 	out, err := d.run(ctx, "container", "inspect", name)
 	if err != nil {
@@ -207,12 +226,15 @@ func (d *driver) transition(ctx context.Context, in spec.TransitionInput) (err e
 	switch in.To {
 	case "absent":
 		if c == nil {
-			return nil
+			return d.remove(ctx, in.Identity)
 		}
 		if err := d.end(ctx, in.Identity, c); err != nil {
 			return err
 		}
-		_, err = d.run(ctx, "container", "rm", name)
+		if _, err := d.run(ctx, "container", "rm", name); err != nil {
+			return err
+		}
+		return d.remove(ctx, in.Identity)
 	case "running":
 		switch {
 		case c == nil:

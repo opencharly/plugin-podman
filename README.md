@@ -4,15 +4,21 @@ The plugin of the driver word `podman`. charly does not carry this plugin, so it
 
 ## What it provides
 
-- `driver:podman` — the driver of a `pod` deployment. For the deployment's container it can:
-  - start it, stop it, or remove it (the states `running`, `stopped` and `absent`). A stop asks what runs to end and
-    waits: the stop time recorded on the container, or `90s`. What still runs then it ends by force, and says so;
+- `driver:podman` — the driver of a `pod` deployment. It can:
+  - create the deployment's container from its built image and start it. A container the deployment had is ended
+    and removed first; its volumes keep what they hold. The new container gets those volumes, the deployment's
+    environment values and secrets, and the container networks that the deployment provides to others or is bound
+    to. With such networks or without, it reaches the internet when its host does;
+  - start it, stop it, or remove it (the states `running`, `stopped` and `absent`). A stop asks the programs in the
+    container to end, and waits for the longest `stop_timeout` of the image's services, or for `90s` where none
+    states one. What still runs then it ends by force, and the command says so;
   - say its state;
   - name the container, so that charly runs commands in it;
   - show what it has written to its log.
 
-It does not create the container: it serves no `realize`, so a deployment has a container only if something else made
-it.
+A deployment that publishes a port, and one written inside another, are not realized yet: the driver refuses them
+before it changes anything. For each secret the driver puts the value in podman's secret store, and removes it
+with the container.
 
 The driver acts only on the deployment's container: the one named as the deployment, with each dot written `--`
 (`web.proxy` is `web--proxy`), that carries the label `charly.deployment=<deployment>`. It leaves every other

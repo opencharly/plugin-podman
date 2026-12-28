@@ -14,5 +14,6 @@ import (
 func NewServer() pb.CharlyServer {
 	d := newDriver()
 	return sdk.NewDriverServer("github.com/opencharly/plugin-podman", word,
-		sdk.DriverMethods{Transition: d.transition, Status: d.status, Venue: d.venue, Log: d.log})
+		sdk.DriverMethods{Transition: d.transition, Status: d.status, Venue: d.venue, Log: d.log,
+			Admit: d.admit, Realize: d.realize})
 }
