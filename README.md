@@ -4,12 +4,18 @@ The plugin of the driver word `podman`, the default driver of charly's `pod` dep
 
 ## What it provides
 
-- `driver:podman` — the pod driver: it moves a deployment's container between running, stopped and absent, says its
-  status, says where a command for it runs, and hands on its log. It does not create a deployment yet: `realize`
-  waits for charly to hand a built image over (opencharly/charly#1772).
+- `driver:podman` — the driver of a `pod` deployment. For the deployment's container it can:
+  - start it, stop it, or remove it (the states `running`, `stopped` and `absent`);
+  - say its state;
+  - name the container, so that charly runs commands in it;
+  - show what it has written to its log.
 
-The driver acts only on a container that carries the label `charly.deployment` with the deployment's name. It runs
-`/usr/bin/podman` as your account, against your own podman store.
+It cannot create the container yet. That step, `realize`, waits for charly to hand the driver a built image
+(opencharly/charly#1772), so a deployment has a container only if something else made it.
+
+The driver acts only on the container named `charly-<deployment>` that carries the label
+`charly.deployment=<deployment>`; it leaves every other container alone. It runs `/usr/bin/podman` as the user that
+charly runs as, against that user's own podman store.
 
 ## Use it
 
