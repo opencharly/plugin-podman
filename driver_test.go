@@ -9,7 +9,9 @@ import (
 	"os/user"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/opencharly/sdk"
@@ -267,7 +269,11 @@ func places(t *testing.T, moved map[spec.HostPath]string) func(context.Context, 
 	if err != nil {
 		t.Fatal(err)
 	}
-	run := "/run/user/" + u.Uid
+	// The account's runtime folder, or one of the test's own where the account has no session.
+	run := os.Getenv("XDG_RUNTIME_DIR")
+	if run == "" {
+		run = ownRuntime(t)
+	}
 	at := map[spec.HostPath]string{"~/": u.HomeDir, "$XDG_RUNTIME_DIR": run, "$XDG_RUNTIME_DIR/bus": run + "/bus",
 		"$XDG_DATA_HOME": filepath.Join(u.HomeDir, ".local/share"), "$XDG_CONFIG_HOME": filepath.Join(u.HomeDir, ".config")}
 	for path, place := range moved {
@@ -364,4 +370,28 @@ func TestACancelledFollowIsCancelled(t *testing.T) {
 	if !errors.Is(err, context.Canceled) {
 		t.Errorf("cancelled follow answered %v", err)
 	}
+}
+
+// ownRuntime is a runtime folder for a host that gives the account none, as a CI job does. What podman leaves
+// running under it, its pause process, ends with the test.
+func ownRuntime(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("/var/tmp", "pd-run-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if raw, err := os.ReadFile(filepath.Join(dir, "libpod", "tmp", "pause.pid")); err == nil {
+			pid, err := strconv.Atoi(strings.TrimSpace(string(raw)))
+			if err != nil {
+				t.Errorf("the pause process: %v", err)
+			} else if err := syscall.Kill(pid, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
+				t.Errorf("ending the pause process %d: %v", pid, err)
+			}
+		}
+		if out, err := exec.Command("podman", "unshare", "rm", "-rf", dir).CombinedOutput(); err != nil {
+			t.Errorf("removing %s: %v: %s", dir, err, out)
+		}
+	})
+	return dir
 }
