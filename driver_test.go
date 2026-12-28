@@ -174,3 +174,25 @@ func TestAnExitedContainerSaysItsCode(t *testing.T) {
 		t.Errorf("status %+v, %v", out, err)
 	}
 }
+
+func TestAPausedContainerRunsAndStopsAgain(t *testing.T) {
+	d := liveDriver(t)
+	create(t, d, "held", "sleep", "300")
+	for _, target := range []string{"running", "stopped"} {
+		if err := to(t, d, "held", "running"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := d.run(context.Background(), "pause", containerName("held")); err != nil {
+			t.Fatal(err)
+		}
+		if s := state(t, d, "held"); s != "paused" {
+			t.Fatalf("paused: %s", s)
+		}
+		if err := to(t, d, "held", target); err != nil {
+			t.Fatalf("%s of a paused one: %v", target, err)
+		}
+		if s := state(t, d, "held"); s != target {
+			t.Fatalf("after %s: %s", target, s)
+		}
+	}
+}

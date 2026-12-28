@@ -141,6 +141,12 @@ func (d *driver) transition(ctx context.Context, in spec.TransitionInput) error 
 			return callerror.Errorf("not_found", "%s is not realized, so it cannot stop", in.Identity)
 		case c.State.Status == "exited" || c.State.Status == "created":
 			return nil
+		case c.State.Status == "paused":
+			// podman stops no paused container.
+			if _, err = d.run(ctx, "container", "unpause", name); err != nil {
+				return err
+			}
+			_, err = d.run(ctx, "container", "stop", name)
 		default:
 			_, err = d.run(ctx, "container", "stop", name)
 		}
