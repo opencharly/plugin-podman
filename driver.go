@@ -12,22 +12,15 @@ import (
 	"sync"
 	"time"
 
+	"github.com/opencharly/plugin-podman/params"
 	"github.com/opencharly/sdk"
 	"github.com/opencharly/spec/callerror"
 	"github.com/opencharly/spec/spec"
 )
 
-// The labels of a container this driver made. `charly.deployment` is its ownership mark: the driver never
-// touches a container that does not carry the identity it was asked about.
-const (
-	labelDeployment = "charly.deployment"
-	labelRevision   = "charly.revision"
-	labelAdmitted   = "charly.admitted"
-	// labelStopTimeout is the longest `stop_timeout` of the stack's services, which `realize` records.
-	labelStopTimeout = "charly.stop_timeout"
-	// labelIsolation is the `isolation` of the stack, which `realize` records.
-	labelIsolation = "charly.isolation"
-)
+// labelDeployment is the ownership mark of a container this driver made: the driver never touches a container
+// that does not carry the identity it was asked about.
+const labelDeployment = "charly.deployment"
 
 // stopTimeout is how long a stop waits before it ends what still runs by force, where no service states one
 // (D-DEP-12).
@@ -48,6 +41,13 @@ type driver struct {
 	report func(context.Context, spec.Event) error
 	// hostPath asks core where a host path is (D-PROTO-24).
 	hostPath func(context.Context, spec.HostPath) (spec.Directory, error)
+	// artifact asks core for the directory that holds a built image (D-PROTO-22).
+	artifact func(context.Context, spec.Digest) (spec.Directory, error)
+	// secret asks core for the value of a secret bound to the deployment of the call (D-ROLE-7).
+	secret func(context.Context, spec.Name) (spec.Base64, error)
+	// read and write are the driver's record of a deployment in the state root (D-DEP-5).
+	read  func(context.Context, spec.Ref) (params.Record, error)
+	write func(context.Context, spec.Ref, params.Record) error
 }
 
 func newDriver() *driver {
@@ -69,6 +69,59 @@ func newDriver() *driver {
 				return "", err
 			}
 			return value.HostPath, nil
+		},
+		artifact: func(ctx context.Context, digest spec.Digest) (spec.Directory, error) {
+			executor, err := core(ctx)
+			if err != nil {
+				return "", err
+			}
+			value, err := executor.Get(ctx, spec.StoreKeyWire{Artifact: digest})
+			if err != nil {
+				return "", err
+			}
+			return value.Artifact, nil
+		},
+		secret: func(ctx context.Context, name spec.Name) (spec.Base64, error) {
+			executor, err := core(ctx)
+			if err != nil {
+				return "", err
+			}
+			value, err := executor.Get(ctx, spec.StoreKeyWire{Secret: name})
+			if err != nil {
+				return "", err
+			}
+			return value.Secret, nil
+		},
+		read: func(ctx context.Context, identity spec.Ref) (record params.Record, err error) {
+			executor, err := core(ctx)
+			if err != nil {
+				return record, err
+			}
+			value, err := executor.Get(ctx, spec.StoreKeyWire{State: &spec.StateKey{Identity: identity, Name: word}})
+			if err != nil {
+				return record, err
+			}
+			data, err := json.Marshal(value.State)
+			if err == nil {
+				err = json.Unmarshal(data, &record)
+			}
+			return record, err
+		},
+		write: func(ctx context.Context, identity spec.Ref, record params.Record) error {
+			executor, err := core(ctx)
+			if err != nil {
+				return err
+			}
+			var state spec.Opaque
+			data, err := json.Marshal(record)
+			if err == nil {
+				err = json.Unmarshal(data, &state)
+			}
+			if err != nil {
+				return err
+			}
+			_, err = executor.Put(ctx, spec.PutInputWire{State: &state, Key: spec.StateKey{Identity: identity, Name: word}})
+			return err
 		}}
 }
 
@@ -154,28 +207,29 @@ type container struct {
 	Config struct {
 		Labels map[string]string `json:"Labels"`
 	} `json:"Config"`
+	// record is what the driver recorded of the deployment the container realizes.
+	record params.Record
 }
 
 // inspect reads the container of a deployment. It answers nil where there is none, and refuses a
 // container that carries the name but not the identity: that one is not charly's to act on.
 func (d *driver) inspect(ctx context.Context, identity spec.Ref) (*container, error) {
 	name := containerName(identity)
-	exists, err := d.command(ctx, "container", "exists", name)
-	if err != nil {
+	if there, err := d.exists(ctx, "container", name); err != nil || !there {
 		return nil, err
-	}
-	if err := exists.Run(); err != nil {
-		var exit *exec.ExitError
-		if errors.As(err, &exit) && exit.ExitCode() == 1 {
-			return nil, nil
-		}
-		return nil, failed(ctx, "podman container exists "+name, err, "")
 	}
 	out, err := d.run(ctx, "container", "inspect", name)
 	if err != nil {
 		return nil, err
 	}
-	return ownContainer(identity, out)
+	c, err := ownContainer(identity, out)
+	if err != nil {
+		return nil, err
+	}
+	if c.record, err = d.read(ctx, identity); err != nil {
+		return nil, err
+	}
+	return c, nil
 }
 
 // ownContainer reads the answer of `inspect` for a deployment: one container, with its identity.
@@ -207,12 +261,15 @@ func (d *driver) transition(ctx context.Context, in spec.TransitionInput) (err e
 	switch in.To {
 	case "absent":
 		if c == nil {
-			return nil
+			return d.remove(ctx, in.Identity)
 		}
 		if err := d.end(ctx, in.Identity, c); err != nil {
 			return err
 		}
-		_, err = d.run(ctx, "container", "rm", name)
+		if _, err := d.run(ctx, "container", "rm", name); err != nil {
+			return err
+		}
+		return d.remove(ctx, in.Identity)
 	case "running":
 		switch {
 		case c == nil:
@@ -244,7 +301,7 @@ func (d *driver) end(ctx context.Context, identity spec.Ref, c *container) error
 			return err
 		}
 	}
-	wait, seconds, err := stopWait(name, c.Config.Labels)
+	wait, seconds, err := stopWait(name, c.record.Stop_timeout)
 	if err != nil {
 		return err
 	}
@@ -273,12 +330,12 @@ func forced(took, wait time.Duration, after *container) bool {
 
 // stopWait is how long a stop of the container waits, and the same in the whole seconds podman takes: a part
 // of one waits the next whole one.
-func stopWait(name string, labels map[string]string) (time.Duration, string, error) {
+func stopWait(name string, said spec.Duration) (time.Duration, string, error) {
 	wait := stopTimeout
-	if said := labels[labelStopTimeout]; said != "" {
+	if said != "" {
 		var err error
-		if wait, err = time.ParseDuration(said); err != nil {
-			return 0, "", callerror.Errorf("internal", "the label %s of %s holds %q: %v", labelStopTimeout, name, said, err)
+		if wait, err = time.ParseDuration(string(said)); err != nil {
+			return 0, "", callerror.Errorf("internal", "the record of %s holds the stop_timeout %q: %v", name, said, err)
 		}
 	}
 	return wait, strconv.FormatInt(int64((wait+time.Second-1)/time.Second), 10), nil
@@ -299,10 +356,7 @@ func (d *driver) status(ctx context.Context, in spec.NodeInput) (_ spec.StatusOu
 
 // stateOf is what `status` says of a container there is.
 func stateOf(c *container) spec.StatusOutput {
-	out := spec.StatusOutput{
-		Revision: spec.Digest(c.Config.Labels[labelRevision]),
-		Admitted: spec.Digest(c.Config.Labels[labelAdmitted]),
-	}
+	out := spec.StatusOutput{Revision: c.record.Revision}
 	switch c.State.Status {
 	case "running", "stopping":
 		out.State = "running"
@@ -330,7 +384,7 @@ func (d *driver) venue(ctx context.Context, in spec.NodeInput) (_ spec.VenueOutp
 	if c == nil {
 		return nil, callerror.Errorf("not_found", "%s is not realized, so it has no venue", in.Identity)
 	}
-	return venueOf(in.Identity, c.Config.Labels[labelIsolation]), nil
+	return venueOf(in.Identity, string(c.record.Isolation)), nil
 }
 
 // venueOf is the venue of a deployment's container under its stack's isolation.

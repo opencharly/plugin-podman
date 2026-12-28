@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/opencharly/plugin-podman/params"
 	"github.com/opencharly/sdk"
 	"github.com/opencharly/spec/callerror"
 	pb "github.com/opencharly/spec/proto"
@@ -39,6 +40,30 @@ func TestMain(m *testing.M) {
 		code = 1
 	}
 	os.Exit(code)
+}
+
+// records stands in for the `state` store of core.
+func records(d *driver) {
+	var held sync.Map
+	d.read = func(_ context.Context, identity spec.Ref) (params.Record, error) {
+		said, ok := held.Load(identity)
+		if !ok {
+			return params.Record{}, callerror.Errorf("not_found", "no record of %s", identity)
+		}
+		return said.(params.Record), nil
+	}
+	d.write = func(_ context.Context, identity spec.Ref, record params.Record) error {
+		held.Store(identity, record)
+		return nil
+	}
+}
+
+// record writes what the driver holds of a deployment a test made by hand.
+func record(t *testing.T, d *driver, identity string, said params.Record) {
+	t.Helper()
+	if err := d.write(context.Background(), spec.Ref(identity), said); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // loadImage puts the image in the store of a driver. A registry that answers no pull fails the test: a test that
@@ -87,6 +112,7 @@ func liveDriver(t *testing.T) *driver {
 	d.global = []string{"--root", filepath.Join(dir, "root"), "--runroot", filepath.Join(dir, "run"), "--log-level", "error"}
 	d.report = func(context.Context, spec.Event) error { return nil }
 	d.hostPath = places(t, nil)
+	records(d)
 	t.Cleanup(func() {
 		ctx := context.Background()
 		for _, args := range [][]string{{"container", "rm", "--all", "--force"}, {"image", "rm", "--all", "--force"}} {
@@ -107,8 +133,8 @@ func liveDriver(t *testing.T) *driver {
 func create(t *testing.T, d *driver, identity string, command ...string) {
 	t.Helper()
 	args := append([]string{"create", "--name", containerName(spec.Ref(identity)),
-		"--label", labelDeployment + "=" + identity, "--label", labelRevision + "=sha256:" + strings.Repeat("1", 64),
-		"--label", labelStopTimeout + "=1s", "--label", labelAdmitted + "=sha256:" + strings.Repeat("2", 64), image}, command...)
+		"--label", labelDeployment + "=" + identity, image}, command...)
+	record(t, d, identity, params.Record{Revision: spec.Digest("sha256:" + strings.Repeat("1", 64)), Stop_timeout: "1s"})
 	if _, err := d.run(context.Background(), args...); err != nil {
 		t.Fatal(err)
 	}
@@ -187,7 +213,7 @@ func TestADeploymentMovesBetweenItsStates(t *testing.T) {
 	}
 	out, err := d.status(context.Background(), spec.NodeInput{Identity: "app"})
 	if err != nil || out.Revision != spec.Digest("sha256:"+strings.Repeat("1", 64)) ||
-		out.Admitted != spec.Digest("sha256:"+strings.Repeat("2", 64)) || out.Message != "" {
+		out.Admitted != "" || out.Message != "" {
 		t.Errorf("status %+v, %v", out, err)
 	}
 	for range 2 {
@@ -328,9 +354,10 @@ func TestAStopForcesOnlyWhatDoesNotEndAndSaysSo(t *testing.T) {
 	}
 	// a program that ends by itself with the code of a kill was not forced
 	if _, err := d.run(context.Background(), "create", "--name", "quitter", "--label", labelDeployment+"=quitter",
-		"--label", labelStopTimeout+"=20s", image, "sh", "-c", "trap 'exit 137' TERM; while true; do sleep 0.1; done"); err != nil {
+		image, "sh", "-c", "trap 'exit 137' TERM; while true; do sleep 0.1; done"); err != nil {
 		t.Fatal(err)
 	}
+	record(t, d, "quitter", params.Record{Stop_timeout: "20s"})
 	for _, target := range []string{"running", "stopped"} {
 		if err := to(t, d, "quitter", target); err != nil {
 			t.Fatal(err)
@@ -388,9 +415,10 @@ func TestALogFollowsOnlyWhereAsked(t *testing.T) {
 func TestAMicroVMContainerHasItsVenue(t *testing.T) {
 	d := liveDriver(t)
 	if _, err := d.run(context.Background(), "create", "--name", "deep", "--label", labelDeployment+"=deep",
-		"--label", labelIsolation+"=microvm", image, "true"); err != nil {
+		image, "true"); err != nil {
 		t.Fatal(err)
 	}
+	record(t, d, "deep", params.Record{Isolation: "microvm"})
 	got, err := d.venue(context.Background(), spec.NodeInput{Identity: "deep"})
 	if err != nil {
 		t.Fatal(err)
@@ -621,7 +649,7 @@ func TestAMalformedStopTimeoutIsInternal(t *testing.T) {
 	d := &driver{tool: "/nonexistent"}
 	c := &container{}
 	c.State.Status = "running"
-	c.Config.Labels = map[string]string{labelStopTimeout: "soon"}
+	c.record.Stop_timeout = "soon"
 	if err := d.end(context.Background(), "app", c); code(err) != "internal" {
 		t.Errorf("got %v", err)
 	}
@@ -651,8 +679,8 @@ func TestOnlyTheOneContainerOfTheDeploymentIsRead(t *testing.T) {
 
 // A stop waits the recorded time, 90 seconds where none is, and podman takes whole seconds (D-DEP-12).
 func TestAStopWaitsItsTimeoutInWholeSeconds(t *testing.T) {
-	for said, want := range map[string]string{"": "90", "1s": "1", "1500ms": "2", "2m": "120"} {
-		if _, seconds, err := stopWait("app", map[string]string{labelStopTimeout: said}); err != nil || seconds != want {
+	for said, want := range map[spec.Duration]string{"": "90", "1s": "1", "1500ms": "2", "2m": "120"} {
+		if _, seconds, err := stopWait("app", said); err != nil || seconds != want {
 			t.Errorf("%q: %s, %v, want %s", said, seconds, err, want)
 		}
 	}
@@ -691,14 +719,85 @@ func TestADriverThatCannotReachCoreFails(t *testing.T) {
 	}
 }
 
+// stateClient is core's `state` store alone: it keeps what is put and answers it.
+type stateClient struct {
+	pb.CharlyClient
+	held map[spec.StateKey]spec.Opaque
+}
+
+func (c stateClient) Put(_ context.Context, in *pb.PutInput, _ ...grpc.CallOption) (*pb.PutOutput, error) {
+	var put struct {
+		State spec.Opaque   `json:"state"`
+		Key   spec.StateKey `json:"key"`
+	}
+	if err := json.Unmarshal(in.GetPut(), &put); err != nil {
+		return nil, err
+	}
+	c.held[put.Key] = put.State
+	out, err := json.Marshal(spec.PutOutput{})
+	return &pb.PutOutput{Put: out}, err
+}
+
+func (c stateClient) Get(_ context.Context, in *pb.GetInput, _ ...grpc.CallOption) (*pb.GetOutput, error) {
+	var key spec.StoreKeyWire
+	if err := json.Unmarshal(in.GetGet(), &key); err != nil {
+		return nil, err
+	}
+	state, ok := c.held[*key.State]
+	if !ok {
+		return nil, errors.New("no such record")
+	}
+	out, err := json.Marshal(spec.StoreValueWire{State: &state})
+	return &pb.GetOutput{Get: out}, err
+}
+
+// The driver keeps its record in the `state` store, under the deployment and its own word (D-DEP-5).
+func TestTheDriverKeepsItsRecordInTheStateStore(t *testing.T) {
+	core := stateClient{held: map[spec.StateKey]spec.Opaque{}}
+	ctx := sdk.ContextWithExecutor(context.Background(), sdk.NewInProcExecutor(core, "test"))
+	ctx = sdk.ContextWithCallHeader(ctx, []byte(`{"call_id":"c-1","key":"driver:podman","deadline":"1m","grace":"1s"}`))
+	d := newDriver()
+	want := params.Record{Revision: spec.Digest("sha256:" + strings.Repeat("1", 64)), Stop_timeout: "3s"}
+	if err := d.write(ctx, "web.app", want); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := core.held[spec.StateKey{Identity: "web.app", Name: "podman"}]; !ok {
+		t.Errorf("held %v", core.held)
+	}
+	if got, err := d.read(ctx, "web.app"); err != nil || got != want {
+		t.Errorf("read %+v, %v, want %+v", got, err, want)
+	}
+	if _, err := d.read(ctx, "other"); err == nil {
+		t.Error("a record that is not there")
+	}
+	if _, err := d.read(context.Background(), "web.app"); err == nil {
+		t.Error("a record with no call to serve")
+	}
+	if err := d.write(context.Background(), "web.app", want); err == nil {
+		t.Error("a write with no call to serve")
+	}
+}
+
+// A container the driver has no record of is not reported.
+func TestAContainerWithoutARecordFails(t *testing.T) {
+	d := liveDriver(t)
+	if _, err := d.run(context.Background(), "create", "--name", "bare", "--label", labelDeployment+"=bare", image, "true"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.status(context.Background(), spec.NodeInput{Identity: "bare"}); code(err) != "not_found" {
+		t.Errorf("status: %v", err)
+	}
+}
+
 // A container whose stop time is no duration is not removed.
 func TestAMalformedStopTimeoutKeepsTheContainer(t *testing.T) {
 	d := liveDriver(t)
 	name := containerName("soon")
 	if _, err := d.run(context.Background(), "create", "--name", name, "--label", labelDeployment+"=soon",
-		"--label", labelStopTimeout+"=soon", image, "sleep", "300"); err != nil {
+		image, "sleep", "300"); err != nil {
 		t.Fatal(err)
 	}
+	record(t, d, "soon", params.Record{Stop_timeout: "soon"})
 	// a container that does not run has nothing to end, so its stop time is not read
 	if err := to(t, d, "soon", "stopped"); err != nil {
 		t.Errorf("stopped, before it ran: %v", err)
