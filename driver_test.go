@@ -9,9 +9,7 @@ import (
 	"os/user"
 	"path/filepath"
 	"slices"
-	"strconv"
 	"strings"
-	"syscall"
 	"testing"
 
 	"github.com/opencharly/sdk"
@@ -25,8 +23,18 @@ const image = "docker.io/library/busybox:1.37"
 
 // liveDriver is a driver on the real podman, in a store of its own, so a test touches nothing of the
 // account's containers. It skips where the host has no usable podman (C9).
+// needsSession skips a test that runs containers where the account has no user session: rootless podman has no
+// cgroups and no freezer there (a CI job is such a host).
+func needsSession(t *testing.T) {
+	t.Helper()
+	if _, err := os.Stat(filepath.Join(os.Getenv("XDG_RUNTIME_DIR"), "bus")); os.Getenv("XDG_RUNTIME_DIR") == "" || err != nil {
+		t.Skipf("no user session (XDG_RUNTIME_DIR %q has no bus): rootless podman cannot run containers here", os.Getenv("XDG_RUNTIME_DIR"))
+	}
+}
+
 func liveDriver(t *testing.T) *driver {
 	t.Helper()
+	needsSession(t)
 	d := newDriver()
 	if _, err := os.Stat(d.tool); err != nil {
 		t.Skipf("no podman at %s: %v", d.tool, err)
@@ -59,8 +67,7 @@ func liveDriver(t *testing.T) *driver {
 // The container waits one second before a stop forces it, unless the test says another time.
 func create(t *testing.T, d *driver, identity string, command ...string) {
 	t.Helper()
-	// The driver neither makes nor connects a network, and a CI runner gives a container none of its own.
-	args := append([]string{"create", "--network", "none", "--name", containerName(spec.Ref(identity)),
+	args := append([]string{"create", "--name", containerName(spec.Ref(identity)),
 		"--label", labelDeployment + "=" + identity, "--label", labelRevision + "=sha256:" + strings.Repeat("1", 64),
 		"--label", labelStopTimeout + "=1s", image}, command...)
 	if _, err := d.run(context.Background(), args...); err != nil {
@@ -270,11 +277,7 @@ func places(t *testing.T, moved map[spec.HostPath]string) func(context.Context, 
 	if err != nil {
 		t.Fatal(err)
 	}
-	// The account's runtime folder, or one of the test's own where the account has no session.
 	run := os.Getenv("XDG_RUNTIME_DIR")
-	if run == "" {
-		run = ownRuntime(t)
-	}
 	at := map[spec.HostPath]string{"~/": u.HomeDir, "$XDG_RUNTIME_DIR": run, "$XDG_RUNTIME_DIR/bus": run + "/bus",
 		"$XDG_DATA_HOME": filepath.Join(u.HomeDir, ".local/share"), "$XDG_CONFIG_HOME": filepath.Join(u.HomeDir, ".config")}
 	for path, place := range moved {
@@ -291,6 +294,7 @@ func places(t *testing.T, moved map[spec.HostPath]string) func(context.Context, 
 
 // A moved data root moves podman's store with it (D-PROTO-24).
 func TestAMovedDataRootMovesTheStore(t *testing.T) {
+	needsSession(t)
 	d := newDriver()
 	if _, err := os.Stat(d.tool); err != nil {
 		t.Skipf("no podman at %s: %v", d.tool, err)
@@ -371,28 +375,4 @@ func TestACancelledFollowIsCancelled(t *testing.T) {
 	if !errors.Is(err, context.Canceled) {
 		t.Errorf("cancelled follow answered %v", err)
 	}
-}
-
-// ownRuntime is a runtime folder for a host that gives the account none, as a CI job does. What podman leaves
-// running under it, its pause process, ends with the test.
-func ownRuntime(t *testing.T) string {
-	t.Helper()
-	dir, err := os.MkdirTemp("/var/tmp", "pd-run-")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		if raw, err := os.ReadFile(filepath.Join(dir, "libpod", "tmp", "pause.pid")); err == nil {
-			pid, err := strconv.Atoi(strings.TrimSpace(string(raw)))
-			if err != nil {
-				t.Errorf("the pause process: %v", err)
-			} else if err := syscall.Kill(pid, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
-				t.Errorf("ending the pause process %d: %v", pid, err)
-			}
-		}
-		if out, err := exec.Command("podman", "unshare", "rm", "-rf", dir).CombinedOutput(); err != nil {
-			t.Errorf("removing %s: %v: %s", dir, err, out)
-		}
-	})
-	return dir
 }
