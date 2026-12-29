@@ -49,20 +49,10 @@ func (d *driver) console(ctx context.Context, in spec.NodeInput, t sdk.Terminal)
 func (d *driver) held(ctx context.Context, identity spec.Ref, cmd *exec.Cmd, terminal *os.File, t sdk.Terminal) error {
 	over := make(chan struct{})
 	defer close(over)
-	go func() {
-		for sizes := t.Resize; ; {
-			select {
-			case <-over:
-				return
-			case size, more := <-sizes:
-				if !more {
-					return
-				}
-				// a size that cannot be set leaves the one before: the console stays held
-				_ = pty.Setsize(terminal, &pty.Winsize{Rows: uint16(size.Height), Cols: uint16(size.Width)})
-			}
-		}
-	}()
+	go follow(over, t.Resize, func(size spec.StreamResize) {
+		// a size that cannot be set leaves the one before: the console stays held
+		_ = pty.Setsize(terminal, &pty.Winsize{Rows: uint16(size.Height), Cols: uint16(size.Width)})
+	})
 	go func() {
 		if t.Input != nil {
 			_, _ = io.Copy(terminal, t.Input) // it ends with the input, or with the terminal
@@ -88,4 +78,20 @@ func (d *driver) held(ctx context.Context, identity spec.Ref, cmd *exec.Cmd, ter
 		return callerror.Errorf("unavailable", "podman attach ended while %s runs: %v", identity, ended)
 	}
 	return nil
+}
+
+// follow hands each size of the caller's window to set, until the sizes are closed or the console is over, whichever
+// comes first. A nil channel gives no size, and the console's end still ends it.
+func follow(over <-chan struct{}, sizes <-chan spec.StreamResize, set func(spec.StreamResize)) {
+	for {
+		select {
+		case <-over:
+			return
+		case size, more := <-sizes:
+			if !more {
+				return
+			}
+			set(size)
+		}
+	}
 }

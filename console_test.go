@@ -177,3 +177,32 @@ func TestTheDriverServesAConsole(t *testing.T) {
 		t.Errorf("describe lists %v", out.Method.Driver)
 	}
 }
+
+func TestTheWindowIsFollowedUntilTheSizesOrTheConsoleEnd(t *testing.T) {
+	ended := func(over chan struct{}, sizes chan spec.StreamResize) []spec.StreamResize {
+		t.Helper()
+		var said []spec.StreamResize
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			follow(over, sizes, func(size spec.StreamResize) { said = append(said, size) })
+		}()
+		select {
+		case <-done:
+		case <-time.After(10 * time.Second):
+			t.Fatal("the window is still followed")
+		}
+		return said
+	}
+	closed := make(chan spec.StreamResize, 1)
+	closed <- spec.StreamResize{Height: 24, Width: 80}
+	close(closed)
+	if said := ended(make(chan struct{}), closed); len(said) != 1 || said[0].Width != 80 {
+		t.Errorf("sizes that end: %v", said)
+	}
+	over := make(chan struct{})
+	close(over)
+	if said := ended(over, nil); len(said) != 0 {
+		t.Errorf("a console that ended with no window: %v", said)
+	}
+}
