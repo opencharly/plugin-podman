@@ -8,7 +8,9 @@ The plugin of the driver word `podman`. charly does not carry this plugin, so it
   - create the deployment's container from its built image and start it. A container the deployment had is ended
     and removed first; its volumes keep what they hold. The new container gets those volumes, the deployment's
     environment values and secrets, and the container networks that the deployment provides to others or is bound
-    to. With such networks or without, it reaches the internet when its host does;
+    to. With such networks or without, it reaches the internet when its host does. Where charly does not run as root,
+    a program that runs as the image's user acts on the host as the user charly runs as, so each of the two can
+    change the files that the other writes to a volume. Where charly runs as root, the driver maps no user;
   - start it, stop it, or remove it (the states `running`, `stopped` and `absent`). A stop asks the programs in the
     container to end, and waits for the longest `stop_timeout` of the image's services, or for `90s` where none
     states one. What still runs then it ends by force, and the command says so;

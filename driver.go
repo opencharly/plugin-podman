@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
 	"strconv"
 	"strings"
@@ -37,6 +38,8 @@ type driver struct {
 	// tool is the podman command, and global are the options it takes before the subcommand.
 	tool   string
 	global []string
+	// rootless says that the account is not root's.
+	rootless bool
 	// report sends core a notice of the call being served (D-PROTO-10).
 	report func(context.Context, spec.Event) error
 	// hostPath asks core where a host path is (D-PROTO-24).
@@ -51,7 +54,7 @@ type driver struct {
 }
 
 func newDriver() *driver {
-	return &driver{tool: "/usr/bin/" + string(row.Tool),
+	return &driver{tool: "/usr/bin/" + string(row.Tool), rootless: os.Getuid() != 0,
 		report: func(ctx context.Context, event spec.Event) error {
 			executor, err := core(ctx)
 			if err != nil {
