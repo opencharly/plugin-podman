@@ -574,7 +574,7 @@ func (d *driver) realize(ctx context.Context, in spec.RealizeInput, _ sdk.Arm) (
 		return none, err
 	}
 	// No engine that charly drives starts a deployment by itself (D-DEP-11).
-	args := []string{"container", "create", "--name", name, "--restart", "no",
+	args := []string{"container", "create", "--name", name, "--restart", "no", "--interactive", "--tty",
 		"--label", labelDeployment + "=" + string(in.Identity)}
 	// A rootless pod's user is the host user (D-HW-10): what the host fills a volume with is the workload's own
 	// (D-VOL-4). Root's pods need no mapping, and podman has none for them.

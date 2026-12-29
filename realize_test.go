@@ -140,6 +140,11 @@ func TestADeploymentIsRealizedFromItsImage(t *testing.T) {
 	if err != nil || kept != "no" {
 		t.Errorf("restart: %q, %v", kept, err)
 	}
+	// The main process has a terminal, which is the console of the deployment (D-VENUE-5).
+	terminal, err := d.run(context.Background(), "container", "inspect", "--format", `{{.Config.Tty}} {{.Config.OpenStdin}}`, "web--app")
+	if err != nil || terminal != "true true" {
+		t.Errorf("terminal: %q, %v", terminal, err)
+	}
 	// The record says what was realized, as the schema has it.
 	held, err := d.read(context.Background(), "web.app")
 	admitted, admitErr := d.admit(context.Background(), spec.AdmitInput(in))
