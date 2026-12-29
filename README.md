@@ -23,7 +23,7 @@ The plugin of the driver word `podman`. charly does not carry this plugin, so it
     deployment runs on.
 
 The container is created with a terminal, so its log is one stream: what the process writes to stderr is in it. A
-container created before has no terminal until it is deployed again.
+container created without a terminal has none until it is deployed again.
 
 A deployment that publishes a port, and one written inside another, are not realized yet: the driver refuses them
 before it changes anything. For each secret the driver puts the value in podman's secret store, and removes it

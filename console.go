@@ -47,10 +47,20 @@ func (d *driver) console(ctx context.Context, in spec.NodeInput, t sdk.Terminal)
 // held carries the terminal of a running attach both ways: every size of the caller's window, its input, and what the
 // console writes. The input ending leaves the console as it is, for a caller leaves it by ending the call.
 func (d *driver) held(ctx context.Context, identity spec.Ref, cmd *exec.Cmd, terminal *os.File, t sdk.Terminal) error {
+	over := make(chan struct{})
+	defer close(over)
 	go func() {
-		for size := range t.Resize {
-			// a size that cannot be set leaves the one before: the console stays held
-			_ = pty.Setsize(terminal, &pty.Winsize{Rows: uint16(size.Height), Cols: uint16(size.Width)})
+		for sizes := t.Resize; ; {
+			select {
+			case <-over:
+				return
+			case size, more := <-sizes:
+				if !more {
+					return
+				}
+				// a size that cannot be set leaves the one before: the console stays held
+				_ = pty.Setsize(terminal, &pty.Winsize{Rows: uint16(size.Height), Cols: uint16(size.Width)})
+			}
 		}
 	}()
 	go func() {
@@ -68,16 +78,14 @@ func (d *driver) held(ctx context.Context, identity spec.Ref, cmd *exec.Cmd, ter
 	if ctx.Err() != nil {
 		return failed(ctx, "podman attach", ctx.Err(), "")
 	}
-	if ended == nil {
-		return nil
-	}
-	// The client ends with the exit status of the process whose console it held: that end is no failure.
+	// The client ends with the exit status of the process whose console it held: that end is no failure. One that
+	// ends while the process runs has lost the console.
 	c, err := d.inspect(ctx, identity)
 	if err != nil {
 		return err
 	}
 	if c != nil && c.State.Status == "running" {
-		return failed(ctx, "podman attach", ended, "")
+		return callerror.Errorf("unavailable", "podman attach ended while %s runs: %v", identity, ended)
 	}
 	return nil
 }

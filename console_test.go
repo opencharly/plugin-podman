@@ -2,8 +2,11 @@ package podman
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
+	"os/exec"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -11,6 +14,7 @@ import (
 
 	"github.com/opencharly/plugin-podman/params"
 	"github.com/opencharly/sdk"
+	pb "github.com/opencharly/spec/proto"
 	"github.com/opencharly/spec/spec"
 )
 
@@ -76,7 +80,6 @@ func TestAConsoleIsTheMainProcessAndLeavingItLeavesItRunning(t *testing.T) {
 	go func() {
 		held <- d.console(ctx, spec.NodeInput{Identity: "shell"}, sdk.Terminal{Input: in, Output: out, Resize: sizes})
 	}()
-	out.await(t, "#")
 	if _, err := io.WriteString(typed, "stty size; echo told-$((6*7))\r"); err != nil {
 		t.Fatal(err)
 	}
@@ -124,4 +127,53 @@ func TestNoConsoleWhereNothingRuns(t *testing.T) {
 
 func recordOfTest() params.Record {
 	return params.Record{Revision: spec.Digest("sha256:" + strings.Repeat("1", 64)), Stop_timeout: "1s"}
+}
+
+func TestAConsoleOfAProcessThatEndsWellIsNoFailureAndNeedsNoStreams(t *testing.T) {
+	d := liveDriver(t)
+	withTerminal(t, d, "done", "sh", "-c", "sleep 2")
+	if err := d.console(context.Background(), spec.NodeInput{Identity: "done"}, sdk.Terminal{}); err != nil {
+		t.Errorf("the console of a process that ended well: %v", err)
+	}
+}
+
+func TestAClientThatIsLostWhileTheProcessRunsIsAFailure(t *testing.T) {
+	d := liveDriver(t)
+	withTerminal(t, d, "lost", "sh")
+	out := &seen{more: make(chan struct{}, 1)}
+	in, typed := io.Pipe()
+	defer func() {
+		if err := typed.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	held := make(chan error, 1)
+	go func() {
+		held <- d.console(context.Background(), spec.NodeInput{Identity: "lost"}, sdk.Terminal{Input: in, Output: out})
+	}()
+	if _, err := io.WriteString(typed, "echo held-$((6*7))\r"); err != nil {
+		t.Fatal(err)
+	}
+	out.await(t, "held-42")
+	if said, err := exec.Command("pkill", "-KILL", "-f", "container attach --sig-proxy=false --detach-keys= lost").CombinedOutput(); err != nil {
+		t.Fatalf("ending the client: %v: %s", err, said)
+	}
+	if err := <-held; code(err) != "unavailable" {
+		t.Errorf("a client that is lost: %v", err)
+	}
+}
+
+// Core asks a driver for the methods its describe lists, so the method is served only when it is listed (D-PROTO-5).
+func TestTheDriverServesAConsole(t *testing.T) {
+	said, err := NewServer().Describe(context.Background(), &pb.Empty{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out spec.DescribeOutput
+	if err := json.Unmarshal(said.Describe, &out); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(out.Method.Driver[string(word)], spec.Word("console")) {
+		t.Errorf("describe lists %v", out.Method.Driver)
+	}
 }
