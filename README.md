@@ -25,8 +25,11 @@ The plugin of the driver word `podman`. charly does not carry this plugin, so it
 The container is created with a terminal, so its log is one stream: what the process writes to stderr is in it. A
 container created without a terminal has none until it is deployed again.
 
-A deployment that publishes a port, and one written inside another, are not realized yet: the driver refuses them
-before it changes anything. For each secret the driver puts the value in podman's secret store, and removes it
+A port that a deployment publishes is reached on the host at the address and port charly chose for it; inside the
+container it is the port of the endpoint of that name. A published port that another program of the host holds fails
+the deployment.
+
+A deployment written inside another is not realized yet: the driver refuses it before it changes anything. For each secret the driver puts the value in podman's secret store, and removes it
 with the container.
 
 The driver acts only on the deployment's container: the one named as the deployment, with each dot written `--`

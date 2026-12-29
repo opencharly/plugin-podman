@@ -5,8 +5,13 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -310,10 +315,7 @@ func TestWhatCannotBeRealizedIsRefusedBeforeAnyEffect(t *testing.T) {
 	d := newDriver()
 	for what, change := range map[string]func(*spec.RealizeInput){
 		"inside another": func(in *spec.RealizeInput) { in.Parent = spec.VenueOutput{"container": map[string]any{}} },
-		"publishes http": func(in *spec.RealizeInput) {
-			in.Body = spec.Opaque{"publish": map[string]any{"http": map[string]any{}}}
-		},
-		"no image": func(in *spec.RealizeInput) { in.Artifact.Digest = "" },
+		"no image":       func(in *spec.RealizeInput) { in.Artifact.Digest = "" },
 	} {
 		in := input("app", "sha256:0")
 		change(&in)
@@ -325,6 +327,91 @@ func TestWhatCannotBeRealizedIsRefusedBeforeAnyEffect(t *testing.T) {
 			t.Errorf("realize, %s: %v", what, err)
 		}
 	}
+}
+
+// One publication for each guest port: the address and host port are core's, the guest side the endpoint's.
+func TestEachGuestPortIsPublishedOnce(t *testing.T) {
+	endpoint := map[string]spec.Endpoint{"web": {Port: 80}, "api": {Port: 80, Transport: "tcp"}, "dns": {Port: 53, Transport: "udp"}}
+	at := func(port int) map[string]any { return map[string]any{"address": "127.0.0.1", "port": port} }
+	in := input("app", "sha256:0")
+	in.Body = spec.Opaque{"publish": map[string]any{"web": at(41000), "api": at(41000), "dns": at(41001)}}
+	got, err := publications(in, endpoint)
+	if want := []string{"127.0.0.1:41000:80/tcp", "127.0.0.1:41001:53/udp"}; err != nil || !slices.Equal(got, want) {
+		t.Errorf("publications %v, %v, want %v", got, err, want)
+	}
+	for what, c := range map[string]struct {
+		name  string
+		entry any
+	}{
+		"its image provides no such endpoint": {"gone", at(41000)},
+		"not at one address and host port":    {"web", map[string]any{"address": "127.0.0.1"}},
+		"as {\"port\":41000}":                 {"web", map[string]any{"port": 41000}},
+		`"port":"auto"`:                       {"web", map[string]any{"address": "127.0.0.1", "port": "auto"}},
+	} {
+		in.Body = spec.Opaque{"publish": map[string]any{c.name: c.entry}}
+		if _, err := publications(in, endpoint); code(err) != "invalid" || !strings.Contains(err.Error(), what) {
+			t.Errorf("%s: %v", what, err)
+		}
+	}
+	// A value that has no JSON form is said, not published.
+	in.Body = spec.Opaque{"publish": map[string]any{"web": func() {}}}
+	if _, err := publications(in, endpoint); err == nil {
+		t.Error("a publication that has no JSON form")
+	}
+}
+
+// A published port of a realized pod answers on the host, also after a stop and a start.
+func TestAPublishedPortAnswers(t *testing.T) {
+	d := liveDriver(t)
+	directory, digest := artifactOf(t, d, `ai.opencharly.provide='{"endpoint":{"web":{"port":8080}}}'`,
+		`charly.test=publish`)
+	d.artifact = func(context.Context, spec.Digest) (spec.Directory, error) { return directory, nil }
+	free, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := free.Addr().(*net.TCPAddr).Port
+	if err := free.Close(); err != nil {
+		t.Fatal(err)
+	}
+	in := input("app", digest)
+	at := map[string]any{"address": "127.0.0.1", "port": port}
+	in.Body = spec.Opaque{"publish": map[string]any{"gone": at}}
+	if _, err := d.admit(context.Background(), spec.AdmitInput(in)); code(err) != "invalid" {
+		t.Errorf("admit of an endpoint the image does not provide: %v", err)
+	}
+	in.Body = spec.Opaque{"publish": map[string]any{"web": at}}
+	if _, err := d.realize(context.Background(), in, nil); err != nil {
+		t.Fatal(err)
+	}
+	// `httpd` returns once it listens, so one request answers.
+	serve := func() {
+		t.Helper()
+		if _, err := d.run(context.Background(), "container", "exec", containerName("app"), "sh", "-c",
+			"echo hello >/tmp/page && httpd -p 8080 -h /tmp"); err != nil {
+			t.Fatal(err)
+		}
+		out, err := d.run(context.Background(), "container", "port", containerName("app"))
+		if want := fmt.Sprintf("8080/tcp -> 127.0.0.1:%d", port); err != nil || strings.TrimSpace(out) != want {
+			t.Errorf("podman maps %q, %v, want %q", out, err, want)
+		}
+		client := http.Client{Timeout: 10 * time.Second}
+		response, err := client.Get(fmt.Sprintf("http://127.0.0.1:%d/page", port))
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, err := io.ReadAll(response.Body)
+		if closed := response.Body.Close(); err != nil || closed != nil || string(body) != "hello\n" {
+			t.Errorf("the page %q, %v, %v", body, err, closed)
+		}
+	}
+	serve()
+	for _, target := range []string{"stopped", "running"} {
+		if err := to(t, d, "app", target); err != nil {
+			t.Fatal(err)
+		}
+	}
+	serve()
 }
 
 // layout writes an artifact's directory by hand: an OCI image layout of one image with a user and labels.
@@ -353,6 +440,7 @@ func TestAnArtifactThatCannotBeReadIsRefused(t *testing.T) {
 	for what, labels := range map[string]map[string]string{
 		"the label ai.opencharly.service":     {"ai.opencharly.service": "x"},
 		"the label ai.opencharly.mount":       {"ai.opencharly.mount": "x"},
+		"the label ai.opencharly.provide":     {"ai.opencharly.provide": "x"},
 		"the stop_timeout of the service web": {"ai.opencharly.service": `{"web":{"stop_timeout":"soon"}}`},
 	} {
 		if _, err := readLayout(string(layout(t, "", labels))); err == nil || !strings.Contains(err.Error(), what) {
