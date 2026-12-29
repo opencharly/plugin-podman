@@ -5,7 +5,7 @@ go 1.27.5
 require (
 	github.com/creack/pty v1.1.24
 	github.com/opencharly/sdk v0.2026363.747
-	github.com/opencharly/spec v0.2026363.655
+	github.com/opencharly/spec v0.2026363.1532
 	google.golang.org/grpc v1.86.0
 )
 

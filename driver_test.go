@@ -836,6 +836,9 @@ func TestAContainerWithoutARecordFails(t *testing.T) {
 	if _, err := d.status(context.Background(), spec.NodeInput{Identity: "bare"}); code(err) != "not_found" {
 		t.Errorf("status: %v", err)
 	}
+	if err := d.activate(context.Background(), spec.ActivateInput{Identity: "bare"}); code(err) != "not_found" {
+		t.Errorf("activate: %v", err)
+	}
 }
 
 // A container whose stop time is no duration is not removed.
