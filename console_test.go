@@ -80,7 +80,9 @@ func TestAConsoleIsTheMainProcessAndLeavingItLeavesItRunning(t *testing.T) {
 	go func() {
 		held <- d.console(ctx, spec.NodeInput{Identity: "shell"}, sdk.Terminal{Input: in, Output: out, Resize: sizes})
 	}()
-	if _, err := io.WriteString(typed, "stty size; echo told-$((6*7))\r"); err != nil {
+	// The size reaches the container on its own way, before or after what is typed: the shell says it at once, and
+	// again when the size arrives (SIGWINCH).
+	if _, err := io.WriteString(typed, "trap 'stty size' WINCH; stty size; echo told-$((6*7))\r"); err != nil {
 		t.Fatal(err)
 	}
 	out.await(t, "31 99")

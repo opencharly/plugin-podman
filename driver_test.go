@@ -2,6 +2,7 @@ package podman
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -262,6 +263,16 @@ func TestAContainerThatIsNotCharlysIsNeverTouched(t *testing.T) {
 	}
 }
 
+// decoded is the data of a chunk, which the contract carries as base64 (#StreamChunk).
+func decoded(t *testing.T, w spec.StreamWire) string {
+	t.Helper()
+	data, err := base64.StdEncoding.DecodeString(string(w.Chunk.Data))
+	if err != nil {
+		t.Errorf("a chunk that is no base64: %q", w.Chunk.Data)
+	}
+	return string(data)
+}
+
 func TestLogKeepsStdoutAndStderrApart(t *testing.T) {
 	d := liveDriver(t)
 	create(t, d, "talk", "sh", "-c", "echo out; echo err >&2")
@@ -270,7 +281,7 @@ func TestLogKeepsStdoutAndStderrApart(t *testing.T) {
 	}
 	said := map[string]string{}
 	arm := func(w spec.StreamWire) error {
-		said[w.Chunk.Stream] += string(w.Chunk.Data)
+		said[w.Chunk.Stream] += decoded(t, w)
 		return nil
 	}
 	if err := d.log(context.Background(), spec.LogInput{Identity: "talk", Follow: true}, arm); err != nil {
@@ -389,7 +400,7 @@ func TestALogFollowsOnlyWhereAsked(t *testing.T) {
 		defer cancel()
 		said := ""
 		if err := d.log(ctx, spec.LogInput{Identity: "slow", Follow: follow}, func(w spec.StreamWire) error {
-			said += string(w.Chunk.Data)
+			said += decoded(t, w)
 			return nil
 		}); err != nil {
 			t.Fatal(err)
