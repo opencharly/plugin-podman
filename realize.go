@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"maps"
 	"os"
 	"os/exec"
@@ -230,35 +231,91 @@ func readLabels(labels map[string]string) (imageFacts, error) {
 	return facts, nil
 }
 
-// home is the home of the image's user, which `~/` names (D-SCH-7), as the image's own `/etc/passwd` has it.
-func (d *driver) home(ctx context.Context, id, user string) (string, error) {
-	name, _, _ := strings.Cut(user, ":")
+// An account is the image's user: its ids, which the pod's user namespace maps to the host user, and its home,
+// which `~/` names (D-SCH-7).
+type account struct {
+	uid, gid int
+	home     string
+}
+
+// account reads the image's user from the image's own `/etc/passwd` and `/etc/group`. It asks them only for what
+// `user` does not say in numbers, and for the home only where `home` asks for it.
+func (d *driver) account(ctx context.Context, id, user string, home bool) (account account, err error) {
+	name, group, _ := strings.Cut(user, ":")
 	if name == "" {
 		name = "0"
 	}
+	uid, uidErr := strconv.Atoi(name)
+	gid, gidErr := strconv.Atoi(group)
+	account.uid, account.gid = uid, gid
+	listed := home || uidErr != nil || (group == "" && uid != 0)
+	named := group != "" && gidErr != nil
+	if !listed && !named {
+		return account, nil
+	}
 	container, err := d.run(ctx, "container", "create", id, "true")
 	if err != nil {
-		return "", err
+		return account, err
 	}
-	passwd, err := d.run(ctx, "container", "cp", container+":/etc/passwd", "-")
 	// The scratch container goes even where the call is over.
-	if _, removed := d.run(context.WithoutCancel(ctx), "container", "rm", container); removed != nil {
-		return "", errors.Join(err, removed)
+	defer func() {
+		_, removed := d.run(context.WithoutCancel(ctx), "container", "rm", container)
+		err = errors.Join(err, removed)
+	}()
+	if listed {
+		entry, err := d.entry(ctx, container, "/etc/passwd", name, 7)
+		if err != nil {
+			return account, err
+		}
+		switch {
+		case entry != nil:
+			if account.uid, err = strconv.Atoi(entry[2]); err != nil {
+				return account, callerror.Errorf("invalid", "the uid of the image's user %s: %v", name, err)
+			}
+			if group == "" {
+				if account.gid, err = strconv.Atoi(entry[3]); err != nil {
+					return account, callerror.Errorf("invalid", "the gid of the image's user %s: %v", name, err)
+				}
+			}
+			account.home = entry[5]
+		case home:
+			return account, callerror.Errorf("invalid", "the image's user %s has no home in its /etc/passwd", name)
+		case uidErr != nil:
+			return account, callerror.Errorf("invalid", "the image's user %s is not in its /etc/passwd", name)
+		}
 	}
+	if named {
+		entry, err := d.entry(ctx, container, "/etc/group", group, 4)
+		if err != nil {
+			return account, err
+		}
+		if entry == nil {
+			return account, callerror.Errorf("invalid", "the image's group %s is not in its /etc/group", group)
+		}
+		if account.gid, err = strconv.Atoi(entry[2]); err != nil {
+			return account, callerror.Errorf("invalid", "the gid of the image's group %s: %v", group, err)
+		}
+	}
+	return account, nil
+}
+
+// entry is the line of a container's account file whose name or id is `key`, split into its fields, or nil.
+func (d *driver) entry(ctx context.Context, container, file, key string, fields int) ([]string, error) {
+	out, err := d.run(ctx, "container", "cp", container+":"+file, "-")
 	if err != nil {
-		return "", err
+		return nil, err
 	}
-	archive := tar.NewReader(strings.NewReader(passwd))
+	archive := tar.NewReader(strings.NewReader(out))
 	if _, err := archive.Next(); err != nil {
-		return "", callerror.Errorf("unavailable", "the /etc/passwd of the image: %v", err)
+		return nil, callerror.Errorf("unavailable", "the %s of the image: %v", file, err)
 	}
 	lines := bufio.NewScanner(archive)
 	for lines.Scan() {
-		if f := strings.Split(lines.Text(), ":"); len(f) == 7 && (f[0] == name || f[2] == name) {
-			return f[5], nil
+		if f := strings.Split(lines.Text(), ":"); len(f) == fields && (f[0] == key || f[2] == key) {
+			return f, nil
 		}
 	}
-	return "", callerror.Errorf("invalid", "the image's user %s has no home in its /etc/passwd", name)
+	return nil, lines.Err()
 }
 
 // A mounted is one volume at its mount point. A path below `~/` waits for the home of the image's user.
@@ -482,9 +539,10 @@ func (d *driver) realize(ctx context.Context, in spec.RealizeInput, _ sdk.Arm) (
 	if err != nil {
 		return none, err
 	}
-	home := ""
-	if slices.ContainsFunc(p.mount, func(m mounted) bool { return strings.HasPrefix(m.path, "~/") }) {
-		if home, err = d.home(ctx, id, p.image.user); err != nil {
+	var user account
+	below := slices.ContainsFunc(p.mount, func(m mounted) bool { return strings.HasPrefix(m.path, "~/") })
+	if d.rootless || below {
+		if user, err = d.account(ctx, id, p.image.user, below); err != nil {
 			return none, err
 		}
 	}
@@ -518,8 +576,13 @@ func (d *driver) realize(ctx context.Context, in spec.RealizeInput, _ sdk.Arm) (
 	// No engine that charly drives starts a deployment by itself (D-DEP-11).
 	args := []string{"container", "create", "--name", name, "--restart", "no",
 		"--label", labelDeployment + "=" + string(in.Identity)}
+	// A rootless pod's user is the host user (D-HW-10): what the host fills a volume with is the workload's own
+	// (D-VOL-4). Root's pods need no mapping, and podman has none for them.
+	if d.rootless {
+		args = append(args, "--userns", fmt.Sprintf("keep-id:uid=%d,gid=%d", user.uid, user.gid))
+	}
 	for _, m := range p.mount {
-		args = append(args, "--mount", m.option(home))
+		args = append(args, "--mount", m.option(user.home))
 	}
 	for _, env := range p.binding.env {
 		args = append(args, "--env", env)

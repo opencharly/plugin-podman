@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -430,13 +431,35 @@ func TestTheHomeIsThatOfTheImagesUser(t *testing.T) {
 	if _, err := d.run(context.Background(), "container", "rm", "--force", "homeless"); err != nil {
 		t.Fatal(err)
 	}
-	for user, want := range map[string]string{"": "/root", "nobody": "/home", "65534:65534": "/home"} {
-		if home, err := d.home(context.Background(), image, user); err != nil || home != want {
-			t.Errorf("the home of %q: %q, %v", user, home, err)
+	for user, want := range map[string]account{"": {0, 0, "/root"}, "nobody": {65534, 65534, "/home"},
+		"65534:65534": {65534, 65534, "/home"}, "nobody:root": {65534, 0, "/home"}, "65534:7": {65534, 7, "/home"}} {
+		if got, err := d.account(context.Background(), image, user, true); err != nil || got != want {
+			t.Errorf("the account %q with its home: %v, %v", user, got, err)
 		}
 	}
-	if _, err := d.home(context.Background(), image, "stranger"); code(err) != "invalid" {
-		t.Errorf("a user with no home: %v", err)
+	// Without a home, an id needs no entry, and numbers need no file.
+	for user, want := range map[string]account{"": {}, "4242": {uid: 4242}, "7:8": {uid: 7, gid: 8},
+		"65534": {65534, 65534, "/home"}, "nobody": {65534, 65534, "/home"}, "7:root": {uid: 7}, "7:nobody": {uid: 7, gid: 65534}} {
+		if got, err := d.account(context.Background(), image, user, false); err != nil || got != want {
+			t.Errorf("the account %q: %v, %v", user, got, err)
+		}
+	}
+	// An id with its group asks no file of the image: it may have none.
+	bare := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bare, "Containerfile"), []byte("FROM "+image+"\nRUN rm /etc/passwd\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	id, err := d.run(context.Background(), "build", "--quiet", bare)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := d.account(context.Background(), id, "7:8", false); err != nil || got != (account{uid: 7, gid: 8}) {
+		t.Errorf("the account of an image without /etc/passwd: %v, %v", got, err)
+	}
+	for user, home := range map[string]bool{"stranger": false, "4242": true, "nobody:strangers": false} {
+		if _, err := d.account(context.Background(), image, user, home); code(err) != "invalid" {
+			t.Errorf("the account %q that the image does not have: %v", user, err)
+		}
 	}
 	if left, err := d.run(context.Background(), "container", "ls", "--all", "--quiet"); err != nil || left != "" {
 		t.Errorf("containers left: %q, %v", left, err)
@@ -581,5 +604,54 @@ func TestARecordThatCannotBeWrittenStartsNothing(t *testing.T) {
 	}
 	if s := state(t, d, "app"); s != "absent" {
 		t.Errorf("after it: %s", s)
+	}
+}
+
+func TestAVolumeIsTheHostUsersAndTheBoxUsers(t *testing.T) {
+	d := liveDriver(t)
+	for _, user := range []string{"2000:2000", "0:0"} {
+		dir, digest := artifactOf(t, d, "a=b\nUSER "+user)
+		stands(d, dir, nil)
+		data := t.TempDir()
+		if err := os.WriteFile(filepath.Join(data, "filled"), []byte("host\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		in := input("owner", digest)
+		in.Body = spec.Opaque{"mount": map[string]any{"data": map[string]any{"path": "/data", "name": "v"}}}
+		in.Volume = map[string]spec.VolumePlace{"data": {Directory: spec.Directory(data)}}
+		if _, err := d.realize(context.Background(), in, nil); err != nil {
+			t.Fatal(err)
+		}
+		if got := inside(t, d, "owner", "sh", "-c", "echo box >>/data/filled && echo new >/data/made && id -u"); got != strings.Split(user, ":")[0] {
+			t.Errorf("the box user %s writes what the host filled: %q", user, got)
+		}
+		// The host user still writes what the box made.
+		if err := os.WriteFile(filepath.Join(data, "made"), []byte("host\n"), 0o644); err != nil {
+			t.Errorf("the host user writes what %s made: %v", user, err)
+		}
+		if _, err := d.run(context.Background(), "container", "rm", "--force", "owner"); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestRootsPodsGetNoUserNamespace(t *testing.T) {
+	d := liveDriver(t)
+	d.rootless = false
+	dir, digest := artifactOf(t, d, "a=b\nUSER 4242")
+	stands(d, dir, nil)
+	in := input("rootful", digest)
+	in.Body = spec.Opaque{}
+	if _, err := d.realize(context.Background(), in, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := inside(t, d, "rootful", "cat", "/proc/self/uid_map"); strings.Fields(got)[0] != "0" || strings.Fields(got)[1] != strconv.Itoa(os.Getuid()) {
+		t.Errorf("the mapping of the pod: %q", got)
+	}
+	// A mount point below `~/` still asks the image for the user's home.
+	in.Body = spec.Opaque{"mount": map[string]any{"data": map[string]any{"path": "~/data", "name": "v"}}}
+	in.Volume = map[string]spec.VolumePlace{"data": {Directory: spec.Directory(t.TempDir())}}
+	if _, err := d.realize(context.Background(), in, nil); code(err) != "invalid" {
+		t.Errorf("a user with no home: %v", err)
 	}
 }
