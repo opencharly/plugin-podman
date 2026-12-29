@@ -733,6 +733,41 @@ func TestADriverThatCannotReachCoreFails(t *testing.T) {
 	}
 }
 
+// secretClient is core's `secret` store alone: it answers the value it holds under each name.
+type secretClient struct {
+	pb.CharlyClient
+	held map[spec.Name]spec.Base64
+}
+
+func (c secretClient) Get(_ context.Context, in *pb.GetInput, _ ...grpc.CallOption) (*pb.GetOutput, error) {
+	var key spec.StoreKeyWire
+	if err := json.Unmarshal(in.GetGet(), &key); err != nil {
+		return nil, err
+	}
+	answer := spec.StoreValueWire{}
+	if value, ok := c.held[key.Secret]; ok {
+		answer.Secret = &value
+	}
+	out, err := json.Marshal(answer)
+	return &pb.GetOutput{Get: out}, err
+}
+
+// The driver takes a secret's value as core answers it: an empty one is a value, and no answer is an error.
+func TestTheDriverTakesASecretAsCoreAnswersIt(t *testing.T) {
+	core := secretClient{held: map[spec.Name]spec.Base64{"token": "eHk=", "empty": ""}}
+	ctx := sdk.ContextWithExecutor(context.Background(), sdk.NewInProcExecutor(core, "test"))
+	ctx = sdk.ContextWithCallHeader(ctx, []byte(`{"call_id":"c-1","key":"driver:podman","deadline":"1m","grace":"1s"}`))
+	d := newDriver()
+	for name, want := range core.held {
+		if got, err := d.secret(ctx, name); err != nil || got != want {
+			t.Errorf("the secret %s: %q, %v", name, got, err)
+		}
+	}
+	if got, err := d.secret(ctx, "gone"); err == nil {
+		t.Errorf("a secret core has no value for: %q", got)
+	}
+}
+
 // stateClient is core's `state` store alone: it keeps what is put and answers it.
 type stateClient struct {
 	pb.CharlyClient
@@ -748,7 +783,7 @@ func (c stateClient) Put(_ context.Context, in *pb.PutInput, _ ...grpc.CallOptio
 		return nil, err
 	}
 	c.held[put.Key] = put.State
-	out, err := json.Marshal(spec.PutOutput{})
+	out, err := json.Marshal(spec.PutOutput{Digest: spec.Digest("sha256:" + strings.Repeat("2", 64))})
 	return &pb.PutOutput{Put: out}, err
 }
 

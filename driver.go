@@ -94,7 +94,10 @@ func newDriver() *driver {
 			if err != nil {
 				return "", err
 			}
-			return value.Secret, nil
+			if value.Secret == nil { // an empty secret has a value, the empty one
+				return "", callerror.Errorf("internal", "core answers no value for the secret %s", name)
+			}
+			return *value.Secret, nil
 		},
 		read: func(ctx context.Context, identity spec.Ref) (record params.Record, err error) {
 			executor, err := core(ctx)
