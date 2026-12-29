@@ -41,9 +41,6 @@ func refused(in spec.AdmitInput) error {
 	switch {
 	case len(in.Parent) != 0:
 		return callerror.Errorf("unmet", "%s is written inside another deployment, and driver:podman realizes none inside one yet (D-NEST-5)", in.Identity)
-	case len(entries(in.Body, "publish")) != 0:
-		return callerror.Errorf("unmet", "%s publishes %s, and driver:podman publishes no port yet (D-PUB-1)", in.Identity,
-			strings.Join(slices.Sorted(maps.Keys(entries(in.Body, "publish"))), ", "))
 	case in.Artifact.Digest == "":
 		return callerror.Errorf("invalid", "%s has no image to be realized from", in.Identity)
 	}
@@ -82,6 +79,7 @@ type plan struct {
 	image   imageFacts
 	binding bound
 	mount   []mounted
+	publish []string // one `--publish` value for each guest port that is published
 }
 
 // plan checks every part of the input that can be checked without an effect. `admit` answers from it, and
@@ -101,10 +99,45 @@ func (d *driver) plan(ctx context.Context, in spec.RealizeInput) (plan, error) {
 	if p.binding, err = bindings(in); err != nil {
 		return p, err
 	}
+	if p.publish, err = publications(in, p.image.endpoint); err != nil {
+		return p, err
+	}
 	if p.mount, err = d.mounts(ctx, in, p.image); err != nil {
 		return p, err
 	}
 	return p, d.networks(ctx, in.Identity, p.binding)
+}
+
+// publications answers the port mappings of a deployment: each entry of its `publish` has the address and the
+// host port that core chose (D-PUB-1, D-PUB-3), and its guest side is the port of the endpoint of that name
+// (D-VAL-13). Endpoints that share a guest port and transport share one publication.
+func publications(in spec.RealizeInput, endpoint map[string]spec.Endpoint) ([]string, error) {
+	var out []string
+	written := entries(in.Body, "publish")
+	for _, name := range slices.Sorted(maps.Keys(written)) {
+		data, err := json.Marshal(written[name])
+		if err != nil {
+			return nil, err
+		}
+		var at struct {
+			Address string
+			Port    int
+		}
+		if err := json.Unmarshal(data, &at); err != nil || at.Address == "" || at.Port == 0 {
+			return nil, callerror.Errorf("invalid", "%s publishes %s as %s, not at one address and host port", in.Identity, name, data)
+		}
+		guest, ok := endpoint[name]
+		if !ok {
+			return nil, callerror.Errorf("invalid", "%s publishes %s, and its image provides no such endpoint", in.Identity, name)
+		}
+		transport := guest.Transport
+		if transport == "" {
+			transport = "tcp" // the default of #Endpoint
+		}
+		out = append(out, fmt.Sprintf("%s:%d:%d/%s", at.Address, at.Port, guest.Port, transport))
+	}
+	slices.Sort(out)
+	return slices.Compact(out), nil
 }
 
 // networks checks the networks of a realization against those podman has. A used one exists, since its node is
@@ -150,6 +183,7 @@ type imageFacts struct {
 	user        string
 	stopTimeout time.Duration
 	mount       map[string]spec.LabelMount
+	endpoint    map[string]spec.Endpoint
 }
 
 // readLayout reads an artifact's directory, an OCI image layout of one image (D-PROTO-22): its user and the
@@ -205,16 +239,20 @@ func readLayout(dir string) (imageFacts, error) {
 func readLabels(labels map[string]string) (imageFacts, error) {
 	facts := imageFacts{mount: map[string]spec.LabelMount{}}
 	var stack spec.Labels
+	var provide struct {
+		Endpoint map[string]spec.Endpoint `json:"endpoint"`
+	}
 	for _, l := range []struct {
 		word string
 		into any
-	}{{"service", &stack.Service}, {"mount", &stack.Mount}} {
+	}{{"service", &stack.Service}, {"mount", &stack.Mount}, {"provide", &provide}} {
 		if said, ok := labels["ai.opencharly."+l.word]; ok {
 			if err := json.Unmarshal([]byte(said), l.into); err != nil {
 				return facts, callerror.Errorf("invalid", "the label ai.opencharly.%s of the image holds %q: %v", l.word, said, err)
 			}
 		}
 	}
+	facts.endpoint = provide.Endpoint
 	for _, m := range stack.Mount {
 		facts.mount[string(m.Name)] = m
 	}
@@ -583,6 +621,9 @@ func (d *driver) realize(ctx context.Context, in spec.RealizeInput, _ sdk.Arm) (
 	}
 	for _, m := range p.mount {
 		args = append(args, "--mount", m.option(user.home))
+	}
+	for _, mapping := range p.publish {
+		args = append(args, "--publish", mapping)
 	}
 	for _, env := range p.binding.env {
 		args = append(args, "--env", env)
