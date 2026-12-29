@@ -608,7 +608,7 @@ func (d *driver) realize(ctx context.Context, in spec.RealizeInput, _ sdk.Arm) (
 		}
 	}
 	// The record stands before the container it describes does.
-	if err := d.write(ctx, in.Identity, params.Record{Revision: digest, Stop_timeout: duration(p.image.stopTimeout)}); err != nil {
+	if err := d.write(ctx, in.Identity, params.Record{Revision: digest, Admitted: true, Stop_timeout: duration(p.image.stopTimeout)}); err != nil {
 		return none, err
 	}
 	// No engine that charly drives starts a deployment by itself (D-DEP-11).

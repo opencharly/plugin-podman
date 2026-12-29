@@ -252,6 +252,23 @@ func ownContainer(identity spec.Ref, out string) (*container, error) {
 	return &all[0], nil
 }
 
+// activate makes the admitted revision the active one, which core asks for once the `ready` checks pass
+// (D-REAL-6). A revision that is active already stays so.
+func (d *driver) activate(ctx context.Context, in spec.ActivateInput) (err error) {
+	defer concerning(in.Identity, &err)
+	c, err := d.inspect(ctx, in.Identity)
+	switch {
+	case err != nil:
+		return err
+	case c == nil:
+		return callerror.Errorf("not_found", "%s is not realized, so it has no revision to activate", in.Identity)
+	case c.record.Revision != in.Revision:
+		return callerror.Errorf("conflict", "%s has not admitted the revision %s", in.Identity, in.Revision)
+	}
+	c.record.Admitted = false
+	return d.write(ctx, in.Identity, c.record)
+}
+
 // transition moves a deployment to `running`, `stopped` or `absent`. A target it is in already is reached.
 func (d *driver) transition(ctx context.Context, in spec.TransitionInput) (err error) {
 	defer concerning(in.Identity, &err)
@@ -364,6 +381,9 @@ func (d *driver) status(ctx context.Context, in spec.NodeInput) (_ spec.StatusOu
 // stateOf is what `status` says of a container there is.
 func stateOf(c *container) spec.StatusOutput {
 	out := spec.StatusOutput{Revision: c.record.Revision}
+	if c.record.Admitted {
+		out = spec.StatusOutput{Admitted: c.record.Revision}
+	}
 	switch c.State.Status {
 	case "running", "stopping":
 		out.State = "running"

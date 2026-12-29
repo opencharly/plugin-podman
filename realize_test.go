@@ -122,8 +122,22 @@ func TestADeploymentIsRealizedFromItsImage(t *testing.T) {
 		t.Errorf("venue %v", out.Venue)
 	}
 	status, err := d.status(context.Background(), spec.NodeInput{Identity: "web.app"})
-	if err != nil || status.State != "running" || status.Revision != admitted.Revision {
+	if err != nil || status.State != "running" || status.Admitted != admitted.Revision || status.Revision != "" {
 		t.Errorf("status %+v, %v", status, err)
+	}
+	// The revision is the admitted one until `activate` makes it the active one; only that one is activated.
+	other := spec.Digest("sha256:" + strings.Repeat("9", 64))
+	if err := d.activate(context.Background(), spec.ActivateInput{Identity: "web.app", Revision: other}); code(err) != "conflict" {
+		t.Errorf("activate of another revision: %v", err)
+	}
+	for range 2 { // a revision that is active already stays so
+		if err := d.activate(context.Background(), spec.ActivateInput{Identity: "web.app", Revision: admitted.Revision}); err != nil {
+			t.Fatal(err)
+		}
+		status, err = d.status(context.Background(), spec.NodeInput{Identity: "web.app"})
+		if err != nil || status.Revision != admitted.Revision || status.Admitted != "" {
+			t.Errorf("status of an active deployment %+v, %v", status, err)
+		}
 	}
 	for command, want := range map[string]string{
 		"echo $GREETING":                        "hello there",
@@ -162,6 +176,9 @@ func TestADeploymentIsRealizedFromItsImage(t *testing.T) {
 	if _, err := d.realize(context.Background(), in, nil); err != nil {
 		t.Fatal(err)
 	}
+	if status, err := d.status(context.Background(), spec.NodeInput{Identity: "web.app"}); err != nil || status.Revision != "" || status.Admitted == "" {
+		t.Errorf("a second realization is active before it is activated: %+v, %v", status, err)
+	}
 	if got := inside(t, d, "web.app", "sh", "-c", "cat /named/f; echo ${API_KEY:-none}"); got != "x\nnone" {
 		t.Errorf("after the second realization: %q", got)
 	}
@@ -170,6 +187,9 @@ func TestADeploymentIsRealizedFromItsImage(t *testing.T) {
 	}
 	if left, err := d.run(context.Background(), "secret", "ls", "--format", "{{.Name}}"); err != nil || left != "" {
 		t.Errorf("secrets left: %q, %v", left, err)
+	}
+	if err := d.activate(context.Background(), spec.ActivateInput{Identity: "web.app", Revision: admitted.Revision}); code(err) != "not_found" {
+		t.Errorf("activate of a deployment that is gone: %v", err)
 	}
 }
 
