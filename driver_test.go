@@ -251,6 +251,9 @@ func TestAContainerThatIsNotCharlysIsNeverTouched(t *testing.T) {
 	if err := d.log(context.Background(), spec.LogInput{Identity: "other"}, nil); code(err) != "unavailable" {
 		t.Errorf("log of a stranger's container: %v", err)
 	}
+	if _, err := from(t, d, "other", "/etc"); code(err) != "unavailable" {
+		t.Errorf("copy from a stranger's container: %v", err)
+	}
 	if err := to(t, d, "other", "absent"); code(err) != "unavailable" {
 		t.Errorf("absent of a stranger's container: %v", err)
 	}
