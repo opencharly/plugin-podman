@@ -3,6 +3,7 @@ package podman
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -436,7 +437,7 @@ type armWriter struct {
 func (w *armWriter) Write(p []byte) (int, error) {
 	w.send.Lock()
 	defer w.send.Unlock()
-	if err := w.arm(spec.StreamWire{Chunk: &spec.StreamChunk{Stream: w.stream, Data: spec.Base64(p)}}); err != nil {
+	if err := w.arm(spec.StreamWire{Chunk: &spec.StreamChunk{Stream: w.stream, Data: spec.Base64(base64.StdEncoding.EncodeToString(p))}}); err != nil {
 		return 0, err
 	}
 	return len(p), nil

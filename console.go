@@ -5,6 +5,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"sync"
 
 	"github.com/creack/pty"
 	"github.com/opencharly/sdk"
@@ -47,12 +48,20 @@ func (d *driver) console(ctx context.Context, in spec.NodeInput, t sdk.Terminal)
 // held carries the terminal of a running attach both ways: every size of the caller's window, its input, and what the
 // console writes. The input ending leaves the console as it is, for a caller leaves it by ending the call.
 func (d *driver) held(ctx context.Context, identity spec.Ref, cmd *exec.Cmd, terminal *os.File, t sdk.Terminal) error {
+	// The sizes are followed only as long as the console is held: the caller closes the terminal next, and nothing may
+	// set a size on it then.
 	over := make(chan struct{})
-	defer close(over)
-	go follow(over, t.Resize, func(size spec.StreamResize) {
-		// a size that cannot be set leaves the one before: the console stays held
-		_ = pty.Setsize(terminal, &pty.Winsize{Rows: uint16(size.Height), Cols: uint16(size.Width)})
+	var following sync.WaitGroup
+	following.Go(func() {
+		follow(over, t.Resize, func(size spec.StreamResize) {
+			// a size that cannot be set leaves the one before: the console stays held
+			_ = pty.Setsize(terminal, &pty.Winsize{Rows: uint16(size.Height), Cols: uint16(size.Width)})
+		})
 	})
+	defer func() {
+		close(over)
+		following.Wait()
+	}()
 	go func() {
 		if t.Input != nil {
 			_, _ = io.Copy(terminal, t.Input) // it ends with the input, or with the terminal
