@@ -1,8 +1,7 @@
 // Package podman serves the driver `podman` of the subsystem `pod` (D-PODMAN-1): it drives the podman command
 // of the account core runs as.
 //
-// Core calls NewServer in its own process for the copy its binary carries, and cmd/serve starts the
-// same server as a process of its own.
+// cmd/serve starts the server as a process of its own; charly carries no copy of this plugin.
 package podman
 
 import (

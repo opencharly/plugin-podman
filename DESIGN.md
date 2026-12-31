@@ -54,9 +54,8 @@ port another program of the host holds fails the deployment.
 values stand on podman's command line, never in podman's own environment, where a name such as
 `XDG_RUNTIME_DIR` would move podman; an environment binding without a text value is `invalid`. For each bound
 secret the driver puts its value into podman's secret store under a name of its own and removes it with the
-container; the deployment's software and steps receive it as the environment variable its name gives, in upper
-case with each `-` written `_` (`openai-key` is `OPENAI_KEY`). A network the node provides is created with the
-label `charly.deployment=<identity>` when the node is realized and removed when the node provides it no more,
+container. A network the node provides is created with the label `charly.deployment=<identity>` when the node
+is realized and removed when the node provides it no more,
 and no other container may still be on it; a bound network podman does not have, or a network the node provides
 that another deployment owns, is `unmet`.
 
@@ -72,7 +71,7 @@ container wrote, and with `follow` what it writes.
 before the container is looked at, and a target the container is in already is reached.** `running` starts a stopped container, or unpauses a paused
 one. `stopped` first asks the programs in the container to end and waits for the recorded `stop_timeout`, or
 `90s` where none is recorded, in the whole seconds podman takes; what still runs then is ended by force, and
-the call says so. A container that does not run has nothing to end. A stopped deployment keeps its filesystem.
+the call says so. A stopped container has nothing to end; a paused one is unpaused before it is ended. A stopped deployment keeps its filesystem.
 `absent` ends the container and removes it; a deployment with no container is still cleaned up. The container is created with restart `no`: no engine starts a deployment by itself.
 
 **D-PODMAN-9 `venue`, `copy` and `console` answer the container's place and its streams.** `venue` answers the
