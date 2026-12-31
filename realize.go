@@ -40,7 +40,7 @@ func variable(name string) string { return strings.ToUpper(strings.ReplaceAll(na
 func refused(in spec.AdmitInput) error {
 	switch {
 	case len(in.Parent) != 0:
-		return callerror.Errorf("unmet", "%s is written inside another deployment, and driver:podman realizes none inside one yet (D-NEST-5)", in.Identity)
+		return callerror.Errorf("unmet", "%s is written inside another deployment, and driver:podman realizes none inside one yet (D-PODMAN-2)", in.Identity)
 	case in.Artifact.Digest == "":
 		return callerror.Errorf("invalid", "%s has no image to be realized from", in.Identity)
 	}
