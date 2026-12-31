@@ -71,7 +71,7 @@ func siteArchive(t *testing.T) []byte {
 	return out.Bytes()
 }
 
-// TestACopyGoesBothWaysAndStartsNothing (D-VENUE-6): with a deployment that is stopped and with one that runs.
+// TestACopyGoesBothWaysAndStartsNothing (D-PODMAN-9): with a deployment that is stopped and with one that runs.
 func TestACopyGoesBothWaysAndStartsNothing(t *testing.T) {
 	d := liveDriver(t)
 	create(t, d, "files", "sleep", "300")
@@ -95,7 +95,7 @@ func TestACopyGoesBothWaysAndStartsNothing(t *testing.T) {
 	}
 }
 
-// TestACopyOfWhatIsNotThere (D-VENUE-6): what is not there is `not_found`, and nothing makes it.
+// TestACopyOfWhatIsNotThere (D-PODMAN-9): what is not there is `not_found`, and nothing makes it.
 func TestACopyOfWhatIsNotThere(t *testing.T) {
 	d := liveDriver(t)
 	create(t, d, "files", "true")

@@ -334,7 +334,7 @@ func TestAPausedContainerRunsAndStopsAgain(t *testing.T) {
 }
 
 // A process that ends when it is asked to is not forced; one that ignores the signal is forced after its stop
-// timeout, and the driver says so (D-DEP-12).
+// timeout, and the driver says so (D-PODMAN-8).
 func TestAStopForcesOnlyWhatDoesNotEndAndSaysSo(t *testing.T) {
 	d := liveDriver(t)
 	var said []spec.Event
@@ -425,7 +425,7 @@ func TestALogFollowsOnlyWhereAsked(t *testing.T) {
 	}
 }
 
-// The venue is that of the isolation the container records (D-VENUE-2).
+// The venue is that of the isolation the container records (D-PODMAN-9).
 func TestAMicroVMContainerHasItsVenue(t *testing.T) {
 	d := liveDriver(t)
 	if _, err := d.run(context.Background(), "create", "--name", "deep", "--label", labelDeployment+"=deep",
@@ -487,7 +487,7 @@ func places(t *testing.T, moved map[spec.HostPath]string) func(context.Context, 
 	}
 }
 
-// A moved data root moves podman's store with it (D-PROTO-24).
+// A moved data root moves podman's store with it (D-PODMAN-1).
 func TestAMovedDataRootMovesTheStore(t *testing.T) {
 	needsSession(t)
 	d := newDriver()
@@ -555,7 +555,7 @@ func TestTheDriverAsksCoreForHostPaths(t *testing.T) {
 	}
 }
 
-// A cancelled or expired call answers so (D-PROTO-8).
+// A cancelled or expired call answers so (D-PODMAN-10).
 func TestACancelledFollowIsCancelled(t *testing.T) {
 	d := liveDriver(t)
 	create(t, d, "app", "sh", "-c", "echo out; sleep 300")
@@ -573,7 +573,7 @@ func TestACancelledFollowIsCancelled(t *testing.T) {
 	}
 }
 
-// The venue serves what the driver row gives (D-DRV-3), and nothing else.
+// The venue serves what the driver row gives (D-PODMAN-9), and nothing else.
 func TestTheRowIsTheDriverTables(t *testing.T) {
 	if row.Subsystem != "pod" || newDriver().tool != "/usr/bin/"+string(row.Tool) {
 		t.Errorf("row %+v, tool %s", row, newDriver().tool)
@@ -592,7 +592,7 @@ func rowAccess() []any {
 	return out
 }
 
-// A microVM venue serves no `exec` (D-VENUE-2); no other isolation takes an access away.
+// A microVM venue serves no `exec` (D-PODMAN-9); no other isolation takes an access away.
 func TestAMicroVMVenueServesNoExec(t *testing.T) {
 	for isolation, exec := range map[string]bool{"": true, "userns": true, "microvm": false} {
 		out := venueOf("web.db", isolation)
@@ -669,7 +669,7 @@ func TestAMalformedStopTimeoutIsInternal(t *testing.T) {
 	}
 }
 
-// A container is a foreign name of its deployment: the identity with each dot written `--` (D-NEST-4).
+// A container is a foreign name of its deployment: the identity with each dot written `--` (D-PODMAN-1).
 func TestTheContainerIsNamedAfterTheDeployment(t *testing.T) {
 	for identity, want := range map[spec.Ref]string{"app": "app", "web.proxy": "web--proxy", "a.b.c": "a--b--c"} {
 		if got := containerName(identity); got != want {
@@ -691,7 +691,7 @@ func TestOnlyTheOneContainerOfTheDeploymentIsRead(t *testing.T) {
 	}
 }
 
-// A stop waits the recorded time, 90 seconds where none is, and podman takes whole seconds (D-DEP-12).
+// A stop waits the recorded time, 90 seconds where none is, and podman takes whole seconds (D-PODMAN-8).
 func TestAStopWaitsItsTimeoutInWholeSeconds(t *testing.T) {
 	for said, want := range map[spec.Duration]string{"": "90", "1s": "1", "1500ms": "2", "2m": "120"} {
 		if _, seconds, err := stopWait("app", said); err != nil || seconds != want {
@@ -800,7 +800,7 @@ func (c stateClient) Get(_ context.Context, in *pb.GetInput, _ ...grpc.CallOptio
 	return &pb.GetOutput{Get: out}, err
 }
 
-// The driver keeps its record in the `state` store, under the deployment and its own word (D-DEP-5).
+// The driver keeps its record in the `state` store, under the deployment and its own word (D-PODMAN-7).
 func TestTheDriverKeepsItsRecordInTheStateStore(t *testing.T) {
 	core := stateClient{held: map[spec.StateKey]spec.Opaque{}}
 	ctx := sdk.ContextWithExecutor(context.Background(), sdk.NewInProcExecutor(core, "test"))

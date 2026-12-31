@@ -165,7 +165,7 @@ func TestAClientThatIsLostWhileTheProcessRunsIsAFailure(t *testing.T) {
 	}
 }
 
-// Core asks a driver for the methods its describe lists, so the method is served only when it is listed (D-PROTO-5).
+// Core asks a driver for the methods its describe lists, so the method is served only when it is listed.
 func TestTheDriverServesAConsole(t *testing.T) {
 	said, err := NewServer().Describe(context.Background(), &pb.Empty{})
 	if err != nil {

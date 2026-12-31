@@ -13,7 +13,7 @@ import (
 )
 
 // copy unpacks the archive of its caller in a directory of the deployment, or answers a file or directory of it as an
-// archive (D-VENUE-6). podman reaches the files of a container that is stopped, and leaves it stopped. It takes an archive
+// archive (D-PODMAN-9). podman reaches the files of a container that is stopped, and leaves it stopped. It takes an archive
 // that breaks off for a whole one, so the end of the input decides whether a copy into the deployment has worked.
 func (d *driver) copy(ctx context.Context, in spec.CopyInput, t sdk.Terminal) (err error) {
 	defer concerning(in.Identity, &err)
