@@ -6,9 +6,9 @@ import (
 	"github.com/opencharly/spec/spec"
 )
 
-// #Record — the record a realization writes: its revision (D-LAW-7), whether it is only `admitted`, which it
-// is until `activate` makes it the active one (D-REAL-6), the longest `stop_timeout` of the
-// stack's services where one states it (D-DEP-12), and the `isolation` its driver granted, which no method
+// #Record — the record a realization writes: its revision (D-PODMAN-2), whether it is only `admitted`, which it
+// is until `activate` makes it the active one (D-PODMAN-7), the longest `stop_timeout` of the
+// stack's services where one states it (D-PODMAN-7), and the `isolation` its driver granted, which no method
 // of this driver writes while it serves no `grant`.
 type Record struct {
 	Revision spec.Digest `yaml:"revision,omitempty" json:"revision"`

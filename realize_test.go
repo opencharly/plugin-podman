@@ -159,7 +159,7 @@ func TestADeploymentIsRealizedFromItsImage(t *testing.T) {
 	if err != nil || kept != "no" {
 		t.Errorf("restart: %q, %v", kept, err)
 	}
-	// The main process has a terminal, which is the console of the deployment (D-VENUE-5).
+	// The main process has a terminal, which is the console of the deployment (D-PODMAN-9).
 	terminal, err := d.run(context.Background(), "container", "inspect", "--format", `{{.Config.Tty}} {{.Config.OpenStdin}}`, "web--app")
 	if err != nil || terminal != "true true" {
 		t.Errorf("terminal: %q, %v", terminal, err)
@@ -219,7 +219,7 @@ func TestANetworkIsProvidedAndUsed(t *testing.T) {
 	if got := inside(t, d, "use", "sh", "-c", "for i in 1 2 3 4 5; do wget -qO- -T 2 http://srv/i && break; sleep 1; done"); got != "hello" {
 		t.Errorf("the user of the network: %q", got)
 	}
-	// Every pod keeps its way out, with a bound network or with none (D-HW-1).
+	// Every pod keeps its way out, with a bound network or with none (D-PODMAN-2).
 	if _, err := d.realize(context.Background(), input("lone", digest), nil); err != nil {
 		t.Fatal(err)
 	}
@@ -652,7 +652,7 @@ func TestOnlyTheDeploymentsSecretsAreForgotten(t *testing.T) {
 	}
 }
 
-// The revision is the digest of the input (D-LAW-7): the same input has the same one, another input another.
+// The revision is the digest of the input (D-PODMAN-2): the same input has the same one, another input another.
 func TestTheRevisionIsTheDigestOfTheInput(t *testing.T) {
 	d := liveDriver(t)
 	dir := layout(t, "", nil)

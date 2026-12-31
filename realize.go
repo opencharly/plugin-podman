@@ -33,10 +33,10 @@ func networkName(name string) string { return "charly-" + name }
 // dot ends it and no other deployment's secrets share the prefix.
 func secretName(identity spec.Ref, name string) string { return containerName(identity) + "." + name }
 
-// variable is the environment variable of a bound secret (D-SEC-2).
+// variable is the environment variable of a bound secret (D-PODMAN-6).
 func variable(name string) string { return strings.ToUpper(strings.ReplaceAll(name, "-", "_")) }
 
-// refused says what the input asks for that this driver does not do yet, before any effect (D-LAW-5).
+// refused says what the input asks for that this driver does not do yet, before any effect (D-PODMAN-2).
 func refused(in spec.AdmitInput) error {
 	switch {
 	case len(in.Parent) != 0:
@@ -53,7 +53,7 @@ func entries(body spec.Opaque, key string) map[string]any {
 	return m
 }
 
-// revision is the digest of the input of a realization (D-LAW-7). Its maps marshal with their keys in order.
+// revision is the digest of the input of a realization (D-PODMAN-2). Its maps marshal with their keys in order.
 func revision(in any) (spec.Digest, error) {
 	data, err := json.Marshal(in)
 	if err != nil {
@@ -109,8 +109,8 @@ func (d *driver) plan(ctx context.Context, in spec.RealizeInput) (plan, error) {
 }
 
 // publications answers the port mappings of a deployment: each entry of its `publish` has the address and the
-// host port that core chose (D-PUB-1, D-PUB-3), and its guest side is the port of the endpoint of that name
-// (D-VAL-13). Endpoints that share a guest port and transport share one publication.
+// host port that core chose (D-PODMAN-5), and its guest side is the port of the endpoint of that name
+// (D-PODMAN-5). Endpoints that share a guest port and transport share one publication.
 func publications(in spec.RealizeInput, endpoint map[string]spec.Endpoint) ([]string, error) {
 	var out []string
 	written := entries(in.Body, "publish")
@@ -142,7 +142,7 @@ func publications(in spec.RealizeInput, endpoint map[string]spec.Endpoint) ([]st
 
 // networks checks the networks of a realization against those podman has. A used one exists, since its node is
 // realized first; a provided one is nobody else's; one that is provided no more has no other container on it
-// (D-CAP-9).
+// (D-PODMAN-6).
 func (d *driver) networks(ctx context.Context, identity spec.Ref, b bound) error {
 	mine, err := d.owned(ctx, identity)
 	if err != nil {
@@ -186,8 +186,8 @@ type imageFacts struct {
 	endpoint    map[string]spec.Endpoint
 }
 
-// readLayout reads an artifact's directory, an OCI image layout of one image (D-PROTO-22): its user and the
-// labels of its stack (D-CANDY-8).
+// readLayout reads an artifact's directory, an OCI image layout of one image (D-PODMAN-2): its user and the
+// labels of its stack (D-PODMAN-2).
 func readLayout(dir string) (imageFacts, error) {
 	var (
 		index struct {
@@ -270,7 +270,7 @@ func readLabels(labels map[string]string) (imageFacts, error) {
 }
 
 // An account is the image's user: its ids, which the pod's user namespace maps to the host user, and its home,
-// which `~/` names (D-SCH-7).
+// which `~/` names (D-PODMAN-3).
 type account struct {
 	uid, gid int
 	home     string
@@ -375,7 +375,7 @@ func (m mounted) option(home string) string {
 	return option
 }
 
-// mounts are the volumes core realized, each at the path of its mount point (D-VOL-2), read-only where it is
+// mounts are the volumes core realized, each at the path of its mount point (D-PODMAN-3), read-only where it is
 // not writable. The node's entry goes before the image's.
 func (d *driver) mounts(ctx context.Context, in spec.RealizeInput, image imageFacts) ([]mounted, error) {
 	var all []mounted
@@ -396,7 +396,7 @@ func (d *driver) mounts(ctx context.Context, in spec.RealizeInput, image imageFa
 		place := in.Volume[name]
 		m := mounted{kind: "bind", source: string(place.Directory), path: path, readOnly: !writable}
 		if place.EngineVolume != "" {
-			// podman makes a volume that is missing, which no driver may (D-VOL-8).
+			// podman makes a volume that is missing, which no driver may (D-PODMAN-3).
 			m.kind, m.source = "volume", string(place.EngineVolume)
 			if there, err := d.exists(ctx, "volume", m.source); err != nil {
 				return nil, err
@@ -429,7 +429,7 @@ func (d *driver) exists(ctx context.Context, kind, name string) (bool, error) {
 }
 
 // A bound is what the bindings of a realization are: the variables, the secrets and the networks of its
-// container (D-CAP-9).
+// container (D-PODMAN-6).
 type bound struct {
 	env, secret, used, provided []string
 }
@@ -487,7 +487,7 @@ func (d *driver) provide(ctx context.Context, identity spec.Ref, networks []stri
 	return nil
 }
 
-// unprovide removes the networks of a deployment that it provides no more (D-CAP-9).
+// unprovide removes the networks of a deployment that it provides no more (D-PODMAN-6).
 func (d *driver) unprovide(ctx context.Context, identity spec.Ref, keep []string) error {
 	mine, err := d.owned(ctx, identity)
 	if err != nil {
@@ -611,11 +611,11 @@ func (d *driver) realize(ctx context.Context, in spec.RealizeInput, _ sdk.Arm) (
 	if err := d.write(ctx, in.Identity, params.Record{Revision: digest, Admitted: true, Stop_timeout: duration(p.image.stopTimeout)}); err != nil {
 		return none, err
 	}
-	// No engine that charly drives starts a deployment by itself (D-DEP-11).
+	// No engine that charly drives starts a deployment by itself (D-PODMAN-8).
 	args := []string{"container", "create", "--name", name, "--restart", "no", "--interactive", "--tty",
 		"--label", labelDeployment + "=" + string(in.Identity)}
-	// A rootless pod's user is the host user (D-HW-10): what the host fills a volume with is the workload's own
-	// (D-VOL-4). Root's pods need no mapping, and podman has none for them.
+	// A rootless pod's user is the host user (D-PODMAN-4): what the host fills a volume with is the workload's own
+	// (D-PODMAN-4). Root's pods need no mapping, and podman has none for them.
 	if d.rootless {
 		args = append(args, "--userns", fmt.Sprintf("keep-id:uid=%d,gid=%d", user.uid, user.gid))
 	}
@@ -634,7 +634,7 @@ func (d *driver) realize(ctx context.Context, in spec.RealizeInput, _ sdk.Arm) (
 		}
 		args = append(args, "--secret", secretName(in.Identity, secret)+",type=env,target="+variable(secret))
 	}
-	// A pod reaches the internet when its host does, bound networks or none (D-HW-1).
+	// A pod reaches the internet when its host does, bound networks or none (D-PODMAN-2).
 	for _, network := range append(slices.Clone(p.binding.provided), p.binding.used...) {
 		args = append(args, "--network", network)
 	}

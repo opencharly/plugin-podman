@@ -14,8 +14,8 @@ import (
 )
 
 // console holds the terminal of its caller on the console of a deployment, the main process of its container, until
-// that process ends (D-VENUE-5). The caller leaves by ending its call, which ends the attached client alone: the
-// deployment runs on (D-VENUE-6).
+// that process ends (D-PODMAN-9). The caller leaves by ending its call, which ends the attached client alone: the
+// deployment runs on (D-PODMAN-9).
 func (d *driver) console(ctx context.Context, in spec.NodeInput, t sdk.Terminal) (err error) {
 	defer concerning(in.Identity, &err)
 	c, err := d.inspect(ctx, in.Identity)

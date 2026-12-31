@@ -25,13 +25,13 @@ import (
 const labelDeployment = "charly.deployment"
 
 // stopTimeout is how long a stop waits before it ends what still runs by force, where no service states one
-// (D-DEP-12).
+// (D-PODMAN-8).
 const stopTimeout = 90 * time.Second
 
 // word is this driver's word: its row of the driver table is `spec.Drivers[word]`.
 const word = "podman"
 
-// row is this driver's row, which says what it serves (D-DRV-3).
+// row is this driver's row, which says what it serves (D-PODMAN-9).
 var row = spec.Drivers[word]
 
 // A driver runs podman for one account.
@@ -41,15 +41,15 @@ type driver struct {
 	global []string
 	// rootless says that the account is not root's.
 	rootless bool
-	// report sends core a notice of the call being served (D-PROTO-10).
+	// report sends core a notice of the call being served.
 	report func(context.Context, spec.Event) error
-	// hostPath asks core where a host path is (D-PROTO-24).
+	// hostPath asks core where a host path is (D-PODMAN-1).
 	hostPath func(context.Context, spec.HostPath) (spec.Directory, error)
-	// artifact asks core for the directory that holds a built image (D-PROTO-22).
+	// artifact asks core for the directory that holds a built image (D-PODMAN-2).
 	artifact func(context.Context, spec.Digest) (spec.Directory, error)
-	// secret asks core for the value of a secret bound to the deployment of the call (D-ROLE-7).
+	// secret asks core for the value of a secret bound to the deployment of the call (D-PODMAN-6).
 	secret func(context.Context, spec.Name) (spec.Base64, error)
-	// read and write are the driver's record of a deployment in the state root (D-DEP-5).
+	// read and write are the driver's record of a deployment in the state root (D-PODMAN-7).
 	read  func(context.Context, spec.Ref) (params.Record, error)
 	write func(context.Context, spec.Ref, params.Record) error
 }
@@ -137,8 +137,8 @@ func core(ctx context.Context) (*sdk.Executor, error) {
 	return sdk.ExecutorForInvoke(ctx, "github.com/opencharly/plugin-podman")
 }
 
-// environment is what podman needs of the account: a plugin has no environment of its own (D-PROTO-2), so it
-// asks core where the account's places are, and a moved root moves podman with charly (D-PROTO-24).
+// environment is what podman needs of the account: a plugin has no environment of its own so it
+// asks core where the account's places are, and a moved root moves podman with charly (D-PODMAN-1).
 func (d *driver) environment(ctx context.Context) ([]string, error) {
 	env := []string{"PATH=/usr/bin:/usr/sbin:/bin"}
 	for _, v := range []struct {
@@ -161,7 +161,7 @@ func (d *driver) environment(ctx context.Context) ([]string, error) {
 }
 
 // failed is the error of a podman command: a call that was cancelled or ran out of time answers that
-// (D-PROTO-8), any other failure is `unavailable`.
+// (D-PODMAN-10), any other failure is `unavailable`.
 func failed(ctx context.Context, what string, err error, said string) error {
 	if ctx.Err() != nil {
 		return fmt.Errorf("%s: %w", what, ctx.Err())
@@ -193,7 +193,7 @@ func (d *driver) run(ctx context.Context, args ...string) (string, error) {
 	return strings.TrimSpace(out.String()), nil
 }
 
-// concerning names the deployment an error of a call is about (D-PROTO-7).
+// concerning names the deployment an error of a call is about (D-PODMAN-10).
 func concerning(identity spec.Ref, err *error) {
 	var said *callerror.Error
 	if errors.As(*err, &said) && said.Said.Identity == "" {
@@ -202,7 +202,7 @@ func concerning(identity spec.Ref, err *error) {
 }
 
 // containerName is the name of the container of a deployment: a foreign name, the identity with each dot written
-// `--` (D-NEST-4).
+// `--` (D-PODMAN-1).
 func containerName(identity spec.Ref) string { return strings.ReplaceAll(string(identity), ".", "--") }
 
 // A container is what `inspect` says of one.
@@ -253,7 +253,7 @@ func ownContainer(identity spec.Ref, out string) (*container, error) {
 }
 
 // activate makes the admitted revision the active one, which core asks for once the `ready` checks pass
-// (D-REAL-6). A revision that is active already stays so.
+// (D-PODMAN-7). A revision that is active already stays so.
 func (d *driver) activate(ctx context.Context, in spec.ActivateInput) (err error) {
 	defer concerning(in.Identity, &err)
 	c, err := d.inspect(ctx, in.Identity)
@@ -313,7 +313,7 @@ func (d *driver) transition(ctx context.Context, in spec.TransitionInput) (err e
 }
 
 // end asks what runs in the container to end, waits for its stop timeout, ends the rest by force, and says so
-// (D-DEP-12). A container that does not run has nothing to end.
+// (D-PODMAN-8). A container that does not run has nothing to end.
 func (d *driver) end(ctx context.Context, identity spec.Ref, c *container) error {
 	name := containerName(identity)
 	switch c.State.Status {
@@ -401,7 +401,7 @@ func stateOf(c *container) spec.StatusOutput {
 	return out
 }
 
-// venue says where a command for the deployment runs: the container of the driver row's accesses (D-DRV-3).
+// venue says where a command for the deployment runs: the container of the driver row's accesses (D-PODMAN-9).
 func (d *driver) venue(ctx context.Context, in spec.NodeInput) (_ spec.VenueOutput, err error) {
 	defer concerning(in.Identity, &err)
 	c, err := d.inspect(ctx, in.Identity)
@@ -466,8 +466,8 @@ func (w *armWriter) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-// accesses are the accesses of the venue of a deployment this driver creates: its row's (D-DRV-3), without
-// `exec` under `isolation: microvm` (D-VENUE-2).
+// accesses are the accesses of the venue of a deployment this driver creates: its row's (D-PODMAN-9), without
+// `exec` under `isolation: microvm` (D-PODMAN-9).
 func accesses(isolation string) []any {
 	out := []any{}
 	for _, a := range row.Access {
